@@ -49,7 +49,7 @@ from src.detection.video_source import (
     sanitize_stream_url,
 )
 from src.detection.visualizer import draw_scene_preview
-from src.pipeline import TrafficPipeline
+from src.pipeline import LiveCameraSessionProcessor, TrafficPipeline
 
 st.set_page_config(
     page_title="Vehicle Intelligence Command Center",
@@ -366,7 +366,8 @@ st.markdown(_build_command_center_css(_resolve_ui_theme()), unsafe_allow_html=Tr
 # Cached Services & Helpers
 # ---------------------------------------------------------------------------
 @st.cache_resource
-def _get_services() -> Tuple[Settings, TrafficRepository, TrafficAnalyticsService, TrafficChatbot, TrafficPipeline]:
+def _get_services(_cache_rev: int = 2) -> Tuple[Settings, TrafficRepository, TrafficAnalyticsService, TrafficChatbot, TrafficPipeline]:
+    _ = _cache_rev
     settings = get_settings()
     db_manager = DatabaseManager(settings.database_url)
     repo = TrafficRepository(db_manager)
@@ -1364,7 +1365,8 @@ with tab_setup:
                                     commit_line_state(st.session_state)
                                     scene_cfg = _build_scene_config()
                                     settings.detector_confidence = float(st.session_state["scene_conf"])
-                                    proc = pipeline.start_live_session(
+                                    proc = LiveCameraSessionProcessor(
+                                        pipeline=pipeline,
                                         session_name="live_device_camera",
                                         source_label="device_camera",
                                         width=dw,
