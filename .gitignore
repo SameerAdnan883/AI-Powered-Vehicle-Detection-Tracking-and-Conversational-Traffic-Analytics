@@ -60,3 +60,9 @@ outputs/*.avi
 outputs/*.db
 outputs/session_*.jpg
 !outputs/session_15_frame_0075.jpg
+
+# Temporary static media served via Streamlit enableStaticServing
+static/*.mp4
+static/.*.mp4
+static/*.tmp
+

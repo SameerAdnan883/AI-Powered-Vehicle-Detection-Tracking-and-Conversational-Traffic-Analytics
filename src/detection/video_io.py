@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import queue
 import re
+import secrets
 import shutil
 import struct
 import subprocess
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 import cv2
 import numpy as np
+
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -341,6 +346,21 @@ def relocate_moov_faststart(src_path: str | Path, dst_path: str | Path) -> Path:
     return dst
 
 
+def _probe_video_fps(video_path: Path, default_fps: float = 30.0) -> float:
+    """Read nominal FPS from a video file safely, falling back to default_fps."""
+    cap = cv2.VideoCapture(str(video_path))
+    try:
+        if cap.isOpened():
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            if 1.0 <= fps <= 120.0:
+                return fps
+    except Exception:
+        pass
+    finally:
+        cap.release()
+    return default_fps
+
+
 def prepare_web_playable_mp4(
     src_path: str | Path,
     dst_path: Optional[str | Path] = None,
@@ -349,8 +369,9 @@ def prepare_web_playable_mp4(
 
     When `ffmpeg` is available (e.g. Streamlit Community Cloud via `packages.txt`),
     transcodes/normalizes OpenCV output (`mp4v` or high-bitrate `avc1`) to
-    web-optimized H.264 (`yuv420p`, `-movflags +faststart`). Otherwise falls back
-    cleanly to pure-Python `moov` atom relocation (`relocate_moov_faststart`).
+    cloud-hardened H.264 (`yuv420p`, `-movflags +faststart`, bounded bitrate and
+    threads to avoid OOM/CPU stalls) while preserving original resolution and FPS.
+    Falls back cleanly to pure-Python `moov` atom relocation (`relocate_moov_faststart`).
     """
     src = Path(src_path)
     target = Path(dst_path) if dst_path is not None else src.with_name(f"{src.stem}_web.mp4")
@@ -358,18 +379,36 @@ def prepare_web_playable_mp4(
 
     ffmpeg_exe = shutil.which("ffmpeg")
     if ffmpeg_exe:
+        fps = _probe_video_fps(src)
+        gop = max(15, min(60, int(round(fps))))
         tmp_out = target.with_name(f".{target.stem}_ffmpeg_{os.getpid()}.mp4")
         cmd = [
             ffmpeg_exe,
             "-y",
+            "-threads",
+            "2",
             "-i",
             str(src),
             "-c:v",
             "libx264",
             "-preset",
             "veryfast",
+            "-tune",
+            "fastdecode",
+            "-profile:v",
+            "main",
             "-crf",
-            "23",
+            "24",
+            "-maxrate",
+            "3500k",
+            "-bufsize",
+            "7000k",
+            "-g",
+            str(gop),
+            "-keyint_min",
+            str(gop),
+            "-sc_threshold",
+            "0",
             "-pix_fmt",
             "yuv420p",
             "-movflags",
@@ -382,10 +421,99 @@ def prepare_web_playable_mp4(
             if proc.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 0:
                 tmp_out.replace(target)
                 return target
-        except Exception:
-            pass
+            _logger.warning(
+                "ffmpeg transcode failed (code=%s) for %s; falling back to faststart relocation: %s",
+                proc.returncode,
+                src,
+                (getattr(proc, "stderr", "") or "").strip()[-300:],
+            )
+        except Exception as exc:
+            _logger.warning(
+                "ffmpeg transcode error for %s; falling back to faststart relocation: %s",
+                src,
+                exc,
+            )
         finally:
             if tmp_out.exists():
                 tmp_out.unlink(missing_ok=True)
 
     return relocate_moov_faststart(src, target)
+
+
+def publish_static_video(
+    src_path: str | Path,
+    static_dir: str | Path,
+    max_keep: int = 3,
+    prefix: str = "replay_",
+    max_static_bytes: int = 195 * 1024 * 1024,
+    min_active_age_sec: float = 1800.0,
+    stale_temp_age_sec: float = 900.0,
+    active_filenames: Optional[Iterable[str]] = None,
+) -> Tuple[Optional[Path], str]:
+    """Publish a processed MP4 into Streamlit's static directory for Range-enabled disk streaming.
+
+    Uses an unpredictable token filename (`prefix` + 16-byte URL-safe token), atomic
+    temp-file replacement, cleanup of expired stale `.tmp`/`.part` leftovers, and
+    active-session-safe retention pruning (`max_keep` newest published files while
+    protecting any file pinned in `active_filenames` or newer than `min_active_age_sec`).
+    Falls back to returning the durable local file path if the prepared MP4 exceeds
+    `max_static_bytes` (Streamlit enforces a 200 MiB static file ceiling).
+    """
+    src = Path(src_path)
+    if not src.exists():
+        raise FileNotFoundError(f"Processed video does not exist: {src}")
+
+    static_root = Path(static_dir)
+    static_root.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+
+    # Clean up only expired leftover temp files so concurrent transcodes are never disrupted.
+    for stale_pattern in ("*.tmp", f".{prefix}*.part"):
+        for stale in static_root.glob(stale_pattern):
+            try:
+                if stale_temp_age_sec > 0 and (now - stale.stat().st_mtime) < stale_temp_age_sec:
+                    continue
+                stale.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    token = secrets.token_urlsafe(16)
+    target = static_root / f"{prefix}{token}.mp4"
+    tmp_target = static_root / f".{prefix}{token}_{os.getpid()}.part"
+
+    try:
+        prepare_web_playable_mp4(src, tmp_target)
+        if not tmp_target.exists() or tmp_target.stat().st_size == 0:
+            return (None, str(src))
+        if tmp_target.stat().st_size > max_static_bytes:
+            _logger.warning(
+                "Prepared MP4 (%d bytes) exceeds static ceiling (%d bytes); falling back to %s",
+                tmp_target.stat().st_size,
+                max_static_bytes,
+                src,
+            )
+            return (None, str(src))
+        tmp_target.replace(target)
+    finally:
+        if tmp_target.exists():
+            tmp_target.unlink(missing_ok=True)
+
+    pinned_names = {str(name) for name in (active_filenames or ())} | {target.name}
+    if max_keep >= 1:
+        published = sorted(
+            static_root.glob(f"{prefix}*.mp4"),
+            key=lambda p: (p.stat().st_mtime_ns, p.name),
+            reverse=True,
+        )
+        now_prune = time.time()
+        for old_file in published[max_keep:]:
+            if old_file.name in pinned_names:
+                continue
+            try:
+                if min_active_age_sec > 0 and (now_prune - old_file.stat().st_mtime) < min_active_age_sec:
+                    continue
+                old_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    return (target, f"/app/static/{target.name}")

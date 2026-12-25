@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import base64
+import os
+import secrets
+import threading
 import time
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -34,7 +37,7 @@ from src.counting.line_counter import DIRECTION_DISPLAY_LABELS
 from src.database.connection import DatabaseManager
 from src.database.repository import TrafficRepository
 from src.detection.detector import VehicleDetector
-from src.detection.video_io import prepare_web_playable_mp4
+from src.detection.video_io import prepare_web_playable_mp4, publish_static_video
 from src.detection.video_source import (
     IPCameraSource,
     LocalCameraSource,
@@ -206,6 +209,49 @@ def _cached_first_frame(video_path: str, file_mtime: float, default_fps: float):
     return extract_first_valid_frame(video_path, default_fps=default_fps)
 
 
+_STATIC_MEDIA_DIR = Path(__file__).resolve().parent / "static"
+_ACTIVE_REPLAY_LOCK = threading.Lock()
+_ACTIVE_REPLAY_FILES: Dict[str, str] = {}
+
+
+def _get_replay_client_id() -> str:
+    """Return a stable per-session identifier for active static-replay retention."""
+    cid = st.session_state.get("replay_client_id")
+    if not cid:
+        cid = secrets.token_hex(8)
+        st.session_state["replay_client_id"] = cid
+    return str(cid)
+
+
+def _current_active_replay_names() -> Tuple[str, ...]:
+    """Snapshot static filenames actively referenced by open Streamlit sessions."""
+    with _ACTIVE_REPLAY_LOCK:
+        return tuple(sorted(set(_ACTIVE_REPLAY_FILES.values())))
+
+
+def _touch_active_replay(disk_path_str: str) -> None:
+    """Pin an active replay file for this session and refresh its mtime."""
+    if not disk_path_str:
+        return
+    p = Path(disk_path_str)
+    cid = _get_replay_client_id()
+    with _ACTIVE_REPLAY_LOCK:
+        _ACTIVE_REPLAY_FILES[cid] = p.name
+    if p.exists():
+        try:
+            os.utime(p, None)
+        except OSError:
+            pass
+
+
+def _release_active_replay() -> None:
+    """Release this session's active replay pin when leaving completed-video playback."""
+    cid = st.session_state.get("replay_client_id")
+    if cid:
+        with _ACTIVE_REPLAY_LOCK:
+            _ACTIVE_REPLAY_FILES.pop(str(cid), None)
+
+
 @st.cache_data(show_spinner=False, max_entries=6)
 def _get_web_playable_video_path(video_path: str, file_mtime: float, file_size: int) -> str:
     """Prepare and cache a browser-streamable H.264 (+faststart) MP4 path once per processed run."""
@@ -213,6 +259,31 @@ def _get_web_playable_video_path(video_path: str, file_mtime: float, file_size: 
     src = Path(video_path)
     web_dst = src.with_name(f"{src.stem}_web.mp4")
     return str(prepare_web_playable_mp4(src, web_dst))
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _publish_replay_static(video_path: str, file_mtime: float, file_size: int) -> Tuple[str, str]:
+    """Publish completed processed MP4 once into ./static/ for chunked /app/static/ Range delivery."""
+    _ = (file_mtime, file_size)
+    disk_path, video_src = publish_static_video(
+        video_path,
+        static_dir=_STATIC_MEDIA_DIR,
+        max_keep=3,
+        active_filenames=_current_active_replay_names(),
+    )
+    return (str(disk_path) if disk_path is not None else "", video_src)
+
+
+def _resolve_replay_video_source(video_path: str) -> str:
+    """Resolve the browser playback URL/path for a completed processed video."""
+    src = Path(video_path)
+    stat = src.stat()
+    disk_path_str, video_src = _publish_replay_static(str(src), stat.st_mtime, stat.st_size)
+    if disk_path_str and not Path(disk_path_str).exists():
+        _publish_replay_static.clear()
+        disk_path_str, video_src = _publish_replay_static(str(src), stat.st_mtime, stat.st_size)
+    _touch_active_replay(disk_path_str)
+    return video_src
 
 
 @st.cache_data(ttl=20, show_spinner=False)
@@ -728,19 +799,16 @@ with tab_setup:
                             if last_frame_bgr["img"] is not None
                             else None
                         )
-                        playable_path = result.annotated_video_path
-                        if playable_path and Path(playable_path).exists():
-                            vid_stat = Path(playable_path).stat()
-                            playable_path = _get_web_playable_video_path(
-                                playable_path, vid_stat.st_mtime, vid_stat.st_size
-                            )
+                        durable_path = result.annotated_video_path
+                        if durable_path and Path(durable_path).exists():
+                            _resolve_replay_video_source(durable_path)
 
                         st.session_state["active_session_id"] = result.session_id
-                        st.session_state["last_video"] = playable_path
+                        st.session_state["last_video"] = durable_path
                         st.session_state["last_snapshots"] = result.snapshot_paths
                         st.session_state["completed_video_run"] = {
                             "session_id": result.session_id,
-                            "annotated_video_path": playable_path,
+                            "annotated_video_path": durable_path,
                             "final_frame_jpeg": final_jpg,
                             "analytics": result.analytics,
                             "elapsed_sec": result.elapsed_sec,
@@ -787,12 +855,9 @@ with tab_setup:
                 vid_out = completed_run.get("annotated_video_path")
                 if vid_out and Path(vid_out).exists():
                     st.markdown("**Processed Video Replay (Saved MP4)**")
-                    vid_stat = Path(vid_out).stat()
-                    cached_vid = _get_web_playable_video_path(
-                        vid_out, vid_stat.st_mtime, vid_stat.st_size
-                    ) if not str(vid_out).endswith("_web.mp4") else str(vid_out)
-                    st.video(cached_vid, format="video/mp4")
+                    st.video(_resolve_replay_video_source(vid_out), format="video/mp4")
                 if st.button("Return to Interactive Counting Line Editor"):
+                    _release_active_replay()
                     st.session_state["completed_video_run"] = None
                     st.rerun()
             else:
