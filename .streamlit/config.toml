@@ -1,2 +1,46 @@
 [server]
 enableStaticServing = true
+
+[theme]
+baseRadius = "0.5rem"
+buttonRadius = "0.4rem"
+showWidgetBorder = true
+showSidebarBorder = true
+
+[theme.dark]
+backgroundColor = "#0B1120"
+secondaryBackgroundColor = "#131D31"
+textColor = "#F8FAFC"
+primaryColor = "#0EA5E9"
+borderColor = "#24324A"
+linkColor = "#38BDF8"
+codeBackgroundColor = "#0F172A"
+codeTextColor = "#E2E8F0"
+dataframeBorderColor = "#24324A"
+dataframeHeaderBackgroundColor = "#162238"
+dataframeHeaderTextColor = "#F8FAFC"
+
+[theme.dark.sidebar]
+backgroundColor = "#0F172A"
+secondaryBackgroundColor = "#162238"
+textColor = "#F8FAFC"
+borderColor = "#1E293B"
+
+[theme.light]
+backgroundColor = "#F4F6FA"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#0F172A"
+primaryColor = "#1D4ED8"
+borderColor = "#CBD5E1"
+linkColor = "#1D4ED8"
+codeBackgroundColor = "#E2E8F0"
+codeTextColor = "#0F172A"
+dataframeBorderColor = "#CBD5E1"
+dataframeHeaderBackgroundColor = "#E2E8F0"
+dataframeHeaderTextColor = "#0F172A"
+
+[theme.light.sidebar]
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F1F5F9"
+textColor = "#0F172A"
+borderColor = "#E2E8F0"

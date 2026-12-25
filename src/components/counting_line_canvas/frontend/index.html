@@ -3,20 +3,36 @@
 <head>
   <meta charset="UTF-8" />
   <style>
+    :root {
+      --shell-bg: #131D31;
+      --shell-border: #24324A;
+      --hud-bg: #0F172A;
+      --hud-border: #24324A;
+      --hud-text: #CBD5E1;
+      --hud-accent: #38BDF8;
+    }
+    body.theme-light {
+      --shell-bg: #FFFFFF;
+      --shell-border: #CBD5E1;
+      --hud-bg: #F8FAFC;
+      --hud-border: #CBD5E1;
+      --hud-text: #334155;
+      --hud-accent: #1D4ED8;
+    }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     html, body {
-      background: #090d16;
+      background: transparent;
       overflow: hidden;
       width: 100%;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     }
     .canvas-shell {
       position: relative;
       width: 100%;
-      border: 1px solid #1e3a5f;
-      border-radius: 6px;
+      border: 1px solid var(--shell-border);
+      border-radius: 8px;
       overflow: hidden;
-      background: #0b1220;
+      background: var(--shell-bg);
     }
     canvas {
       display: block;
@@ -31,21 +47,24 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
-      padding: 6px 10px;
-      background: #0f172a;
-      border-top: 1px solid #1e293b;
-      color: #94a3b8;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 7px 12px;
+      background: var(--hud-bg);
+      border-top: 1px solid var(--hud-border);
+      color: var(--hud-text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       font-size: 11px;
     }
-    .hud-hint strong { color: #22d3ee; }
+    .hud-hint strong { color: var(--hud-accent); }
   </style>
 </head>
 <body>
   <div class="canvas-shell" id="shell">
     <canvas id="sceneCanvas"></canvas>
     <div class="hud-hint">
-      <span id="modeHint">Mode: Draw Line (drag anywhere to draw, or drag A/B/line)</span>
-      <span id="coordReadout">A(0.05, 0.58) → B(0.95, 0.58)</span>
+      <span id="modeHint">╱ Line: drag across road · drag line or A/B to adjust</span>
+      <span id="coordReadout">A(0.05, 0.58) | B(0.95, 0.58)</span>
     </div>
   </div>
 
@@ -95,6 +114,8 @@
       selectedZoneId: null,
       zoneNextNum: 1
     };
+
+    let hoverGhost = { active: false, mode: "draw", x: 0, y: 0 };
 
     let dragState = {
       active: false,
@@ -297,6 +318,93 @@
       }
     }
 
+    function drawActiveToolBadge(s) {
+      const isZone = state.toolMode === "parking_zone";
+      const label = isZone ? "PARKING BOX · DRAG RECTANGLE" : "COUNTING LINE · DRAG ACROSS ROAD";
+      const accent = isZone ? "#f59e0b" : "#00e5ff";
+
+      ctx.save();
+      const fontSize = Math.round(11 * s);
+      ctx.font = `bold ${fontSize}px ui-monospace, monospace`;
+      const textW = ctx.measureText(label).width;
+      const iconW = 16 * s;
+      const padX = 9 * s;
+      const boxW = padX * 2 + iconW + 7 * s + textW;
+      const boxH = 24 * s;
+      const bx = 10 * s;
+      const by = 10 * s;
+
+      ctx.fillStyle = "rgba(9, 13, 22, 0.82)";
+      ctx.strokeStyle = accent;
+      ctx.lineWidth = 1.4 * s;
+      ctx.beginPath();
+      if (ctx.roundRect) {
+        ctx.roundRect(bx, by, boxW, boxH, 5 * s);
+      } else {
+        ctx.rect(bx, by, boxW, boxH);
+      }
+      ctx.fill();
+      ctx.stroke();
+
+      // Draw crisp miniature vector glyph (rectangle vs line+arrow) inside badge
+      const ix = bx + padX;
+      const iy = by + boxH / 2;
+      ctx.strokeStyle = accent;
+      ctx.fillStyle = accent;
+      ctx.lineWidth = 1.7 * s;
+      if (isZone) {
+        ctx.setLineDash([2.5 * s, 2 * s]);
+        ctx.strokeRect(ix + 1 * s, iy - 5 * s, 12 * s, 10 * s);
+        ctx.setLineDash([]);
+        ctx.fillRect(ix, iy - 6 * s, 3 * s, 3 * s);
+        ctx.fillRect(ix + 11 * s, iy + 3 * s, 3 * s, 3 * s);
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(ix + 1 * s, iy + 4 * s);
+        ctx.lineTo(ix + 13 * s, iy - 4 * s);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(ix + 1 * s, iy + 4 * s, 2.2 * s, 0, Math.PI * 2);
+        ctx.arc(ix + 13 * s, iy - 4 * s, 2.2 * s, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      ctx.fillStyle = "#f8fafc";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, ix + iconW + 7 * s, iy + 0.5 * s);
+      ctx.restore();
+    }
+
+    function drawHoverGhost(s) {
+      if (!hoverGhost.active || dragState.active) return;
+      ctx.save();
+      if (hoverGhost.mode === "parking_zone") {
+        const gw = 38 * s;
+        const gh = 26 * s;
+        ctx.strokeStyle = "rgba(245, 158, 11, 0.85)";
+        ctx.fillStyle = "rgba(245, 158, 11, 0.14)";
+        ctx.lineWidth = 1.5 * s;
+        ctx.setLineDash([4 * s, 3 * s]);
+        ctx.fillRect(hoverGhost.x, hoverGhost.y, gw, gh);
+        ctx.strokeRect(hoverGhost.x, hoverGhost.y, gw, gh);
+      } else {
+        ctx.strokeStyle = "rgba(0, 229, 255, 0.80)";
+        ctx.lineWidth = 1.4 * s;
+        ctx.setLineDash([3 * s, 3 * s]);
+        ctx.beginPath();
+        ctx.moveTo(hoverGhost.x - 14 * s, hoverGhost.y);
+        ctx.lineTo(hoverGhost.x + 14 * s, hoverGhost.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = "#00e5ff";
+        ctx.beginPath();
+        ctx.arc(hoverGhost.x, hoverGhost.y, 3.2 * s, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
     function renderScene() {
       if (!canvas.width || !canvas.height) return;
       ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -368,7 +476,7 @@
 
         const midX = (x1 + x2) / 2;
         const midY = Math.max(24 * scaleFactor, (y1 + y2) / 2 - 18 * scaleFactor);
-        const badge = state.direction === "b_to_a" ? "COUNT: B -> A (ACTIVE)" : "COUNT: A -> B (ACTIVE)";
+        const badge = "⊥ COUNT CROSSING";
         ctx.save();
         ctx.font = `bold ${Math.round(13 * scaleFactor)}px ui-monospace, monospace`;
         const tw = ctx.measureText(badge).width + 16 * scaleFactor;
@@ -389,22 +497,23 @@
       drawHandle(x2, y2, "B", dragState.action === "endpoint_b", scaleFactor);
 
       if (state.toolMode === "parking_zone") {
-        coordReadoutEl.textContent = `Parking Zones: ${state.parkingZones.length} configured`;
-        modeHintEl.textContent = "Mode: Parking Zones (drag to create, drag corners/edges to resize, drag interior to move)";
+        coordReadoutEl.textContent = `▢ ${state.parkingZones.length} zone${state.parkingZones.length === 1 ? "" : "s"}`;
+        modeHintEl.textContent = "▢ Box: drag rectangle · drag corners to resize";
       } else {
         coordReadoutEl.textContent =
-          `A(${state.ax.toFixed(2)}, ${state.ay.toFixed(2)}) → B(${state.bx.toFixed(2)}, ${state.by.toFixed(2)})`;
-        modeHintEl.textContent =
-          state.toolMode === "move"
-            ? "Mode: Move Line (drag line to reposition, or drag A/B handles)"
-            : "Mode: Draw Line (drag anywhere to draw new line, or drag A/B/line)";
+          `A(${state.ax.toFixed(2)}, ${state.ay.toFixed(2)}) | B(${state.bx.toFixed(2)}, ${state.by.toFixed(2)})`;
+        modeHintEl.textContent = "╱ Line: drag across road · drag line or A/B to adjust";
       }
+
+      drawHoverGhost(scaleFactor);
+      drawActiveToolBadge(scaleFactor);
     }
 
     function updateCursor(evt) {
       const p = getPointerCanvasAndNorm(evt);
+      const s = Math.max(1.0, Math.min(3.5, Math.min(canvas.width, canvas.height) / 540));
+      let showCreateGhost = false;
       if (state.toolMode === "parking_zone") {
-        const s = Math.max(1.0, Math.min(3.5, Math.min(canvas.width, canvas.height) / 540));
         const hTol = Math.max(12 * p.scaleX, 11 * s);
         if (state.selectedZoneId) {
           const idx = findZoneIndexById(state.selectedZoneId);
@@ -413,11 +522,15 @@
             const delBtn = getDeleteBtnPx(sz, s);
             if (dist(p.xCanvas, p.yCanvas, delBtn.cx, delBtn.cy) <= delBtn.r * 1.2) {
               canvas.style.cursor = "pointer";
+              hoverGhost.active = false;
+              renderScene();
               return;
             }
             for (const hnd of getZoneHandlesPx(sz)) {
               if (Math.abs(p.xCanvas - hnd.x) <= hTol && Math.abs(p.yCanvas - hnd.y) <= hTol) {
                 canvas.style.cursor = hnd.cursor;
+                hoverGhost.active = false;
+                renderScene();
                 return;
               }
             }
@@ -425,22 +538,27 @@
         }
         const hovered = findTopZoneAt(p.xNorm, p.yNorm);
         canvas.style.cursor = hovered ? "move" : "crosshair";
-        return;
-      }
-
-      const hitR = 16 * p.scaleX;
-      const axPx = state.ax * canvas.width;
-      const ayPx = state.ay * canvas.height;
-      const bxPx = state.bx * canvas.width;
-      const byPx = state.by * canvas.height;
-
-      if (dist(p.xCanvas, p.yCanvas, axPx, ayPx) <= hitR || dist(p.xCanvas, p.yCanvas, bxPx, byPx) <= hitR) {
-        canvas.style.cursor = "grab";
-      } else if (state.toolMode === "move" || pointToSegmentDist(p.xCanvas, p.yCanvas, axPx, ayPx, bxPx, byPx) <= 12 * p.scaleX) {
-        canvas.style.cursor = "move";
+        showCreateGhost = !hovered && evt.pointerType !== "touch";
       } else {
-        canvas.style.cursor = "crosshair";
+        const hitR = 16 * p.scaleX;
+        const axPx = state.ax * canvas.width;
+        const ayPx = state.ay * canvas.height;
+        const bxPx = state.bx * canvas.width;
+        const byPx = state.by * canvas.height;
+
+        if (dist(p.xCanvas, p.yCanvas, axPx, ayPx) <= hitR || dist(p.xCanvas, p.yCanvas, bxPx, byPx) <= hitR) {
+          canvas.style.cursor = "grab";
+        } else if (state.toolMode === "move" || pointToSegmentDist(p.xCanvas, p.yCanvas, axPx, ayPx, bxPx, byPx) <= 15 * p.scaleX) {
+          canvas.style.cursor = "move";
+        } else {
+          canvas.style.cursor = "crosshair";
+          showCreateGhost = evt.pointerType !== "touch";
+        }
       }
+      hoverGhost = showCreateGhost
+        ? { active: true, mode: state.toolMode, x: p.xCanvas, y: p.yCanvas }
+        : { active: false, mode: state.toolMode, x: 0, y: 0 };
+      renderScene();
     }
 
     function emitStateToStreamlit(interactionName, interactionTarget) {
@@ -474,6 +592,7 @@
     }
 
     canvas.addEventListener("pointerdown", (evt) => {
+      hoverGhost.active = false;
       const p = getPointerCanvasAndNorm(evt);
       dragState.startNormX = p.xNorm;
       dragState.startNormY = p.yNorm;
@@ -568,7 +687,7 @@
         dragState.action = "endpoint_b";
       } else if (
         state.toolMode === "move" ||
-        pointToSegmentDist(p.xCanvas, p.yCanvas, axPx, ayPx, bxPx, byPx) <= 12 * p.scaleX
+        pointToSegmentDist(p.xCanvas, p.yCanvas, axPx, ayPx, bxPx, byPx) <= 15 * p.scaleX
       ) {
         dragState.action = "move_line";
       } else {
@@ -707,6 +826,12 @@
 
     canvas.addEventListener("pointerup", commitInteraction);
     canvas.addEventListener("pointercancel", commitInteraction);
+    canvas.addEventListener("pointerleave", () => {
+      if (hoverGhost.active) {
+        hoverGhost.active = false;
+        renderScene();
+      }
+    });
 
     function syncHeight() {
       const shell = document.getElementById("shell");
@@ -720,6 +845,14 @@
     window.addEventListener("message", (event) => {
       if (!event.data || event.data.type !== "streamlit:render") return;
       const args = event.data.args || {};
+      const theme = event.data.theme || null;
+      if (theme && theme.base === "light") {
+        document.body.classList.add("theme-light");
+      } else if (theme && theme.base === "dark") {
+        document.body.classList.remove("theme-light");
+      } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+        document.body.classList.add("theme-light");
+      }
 
       state.imageWidth = args.image_width || 960;
       state.imageHeight = args.image_height || 540;

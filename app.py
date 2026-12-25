@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import base64
+import math
 import os
 import secrets
 import threading
@@ -19,7 +19,6 @@ import streamlit as st
 from src.analytics.service import TrafficAnalyticsService
 from src.chatbot.engine import TrafficChatbot
 from src.components.counting_line_canvas import (
-    DIAGONAL_PRESET_LINE,
     apply_canvas_event,
     clear_parking_zones,
     commit_line_state,
@@ -28,7 +27,6 @@ from src.components.counting_line_canvas import (
     init_line_state,
     rename_parking_zone,
     reset_line_state,
-    set_current_line,
     sync_video_source_line,
     zones_to_config_polygons,
 )
@@ -55,121 +53,308 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-@st.cache_data(show_spinner=False)
-def _load_background_image_b64() -> str:
-    img_path = Path(__file__).resolve().parent / "backgroun_image.jpeg"
-    if not img_path.exists():
-        return ""
-    return base64.b64encode(img_path.read_bytes()).decode("ascii")
+def _resolve_ui_theme() -> Optional[str]:
+    """Detect active Streamlit theme ('light' or 'dark') when available."""
+    try:
+        theme_obj = getattr(st.context, "theme", None)
+        theme_type = getattr(theme_obj, "type", None) if theme_obj is not None else None
+        if theme_type in ("light", "dark"):
+            return str(theme_type)
+    except Exception:
+        pass
+    return None
 
 
-_BG_B64 = _load_background_image_b64()
-_BG_IMAGE_CSS = (
-    f'background-image: url("data:image/jpeg;base64,{_BG_B64}");'
-    if _BG_B64
-    else ""
-)
-
-# ---------------------------------------------------------------------------
-# Tactical Dark Command Center Styling
-# ---------------------------------------------------------------------------
-st.markdown(
+def _build_command_center_css(theme_type: Optional[str]) -> str:
+    """Build dual-mode (Dark + Light) enterprise CSS tokens with WCAG-safe contrast."""
+    dark_vars = """
+        --vic-surface: #131D31;
+        --vic-surface-alt: #0F172A;
+        --vic-surface-hover: #1B2942;
+        --vic-border: #24324A;
+        --vic-text: #F8FAFC;
+        --vic-text-muted: #CBD5E1;
+        --vic-accent: #38BDF8;
+        --vic-accent-solid: #0EA5E9;
+        --vic-info-text: #38BDF8;
+        --vic-info-bg: rgba(14, 165, 233, 0.16);
+        --vic-info-border: #0369A1;
+        --vic-success-text: #4ADE80;
+        --vic-success-bg: rgba(22, 163, 74, 0.18);
+        --vic-success-border: #166534;
+        --vic-warn-text: #FBBF24;
+        --vic-warn-bg: rgba(217, 119, 6, 0.18);
+        --vic-warn-border: #B45309;
+        --vic-error-text: #F87171;
+        --vic-error-bg: rgba(220, 38, 38, 0.18);
+        --vic-error-border: #991B1B;
+        --vic-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
     """
+    light_vars = """
+        --vic-surface: #FFFFFF;
+        --vic-surface-alt: #F8FAFC;
+        --vic-surface-hover: #EFF6FF;
+        --vic-border: #CBD5E1;
+        --vic-text: #0F172A;
+        --vic-text-muted: #475569;
+        --vic-accent: #1D4ED8;
+        --vic-accent-solid: #1D4ED8;
+        --vic-info-text: #1E40AF;
+        --vic-info-bg: #DBEAFE;
+        --vic-info-border: #93C5FD;
+        --vic-success-text: #166534;
+        --vic-success-bg: #DCFCE7;
+        --vic-success-border: #86EFAC;
+        --vic-warn-text: #92400E;
+        --vic-warn-bg: #FEF3C7;
+        --vic-warn-border: #FCD34D;
+        --vic-error-text: #991B1B;
+        --vic-error-bg: #FEE2E2;
+        --vic-error-border: #FCA5A5;
+        --vic-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
+    """
+    if theme_type == "light":
+        root_block = f":root {{ {light_vars} }}"
+    elif theme_type == "dark":
+        root_block = f":root {{ {dark_vars} }}"
+    else:
+        root_block = f":root {{ {dark_vars} }}\n@media (prefers-color-scheme: light) {{ :root {{ {light_vars} }} }}"
+
+    return f"""
 <style>
-    .stApp {
-        background-color: #090d16;
-        __BG_IMAGE_CSS__
-        background-size: cover;
-        background-position: center center;
-        background-repeat: no-repeat;
-        background-attachment: fixed;
-        color: #e2e8f0;
-    }
-    [data-testid="stHeader"] {
+    {root_block}
+    .block-container {{
+        padding-top: 1.1rem;
+        padding-bottom: 1.5rem;
+        max-width: 1480px;
+    }}
+    [data-testid="stHeader"] {{
         background: transparent;
-    }
-    section[data-testid="stSidebar"] {
-        background-color: #0f1623;
-        border-right: 1px solid #1e293b;
-    }
-    .cmd-header {
-        background: linear-gradient(90deg, #0f172a 0%, #111827 100%);
-        border: 1px solid #1e3a5f;
-        border-left: 4px solid #00e5ff;
+    }}
+    section[data-testid="stSidebar"] .block-container {{
+        padding-top: 1.1rem;
+        padding-bottom: 1rem;
+    }}
+    .sb-brand {{
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 10px 12px;
         border-radius: 8px;
-        padding: 14px 18px;
-        margin-bottom: 14px;
-    }
-    .cmd-title {
-        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-        font-size: 1.35rem;
+        background-color: var(--vic-surface);
+        border: 1px solid var(--vic-border);
+        border-left: 3px solid var(--vic-accent-solid);
+        margin-bottom: 10px;
+        box-shadow: var(--vic-shadow);
+    }}
+    .sb-brand-title {{
+        font-size: 0.84rem;
+        font-weight: 700;
+        letter-spacing: 0.06em;
+        color: var(--vic-text);
+    }}
+    .sb-brand-dot {{
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.72rem;
+        font-weight: 600;
+        color: var(--vic-success-text);
+    }}
+    .sb-section {{
+        font-size: 0.72rem;
         font-weight: 700;
         letter-spacing: 0.08em;
-        color: #f8fafc;
-        margin: 0 0 8px 0;
-    }
-    .cmd-pills {
+        text-transform: uppercase;
+        color: var(--vic-text-muted);
+        margin: 12px 0 4px 0;
+    }}
+    .sb-chip {{
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.74rem;
+        padding: 5px 8px;
+        border-radius: 6px;
+        border: 1px solid var(--vic-border);
+        background-color: var(--vic-surface);
+        color: var(--vic-text-muted);
+        margin-top: 4px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }}
+    .sb-footer {{
+        margin-top: 18px;
+        padding-top: 10px;
+        border-top: 1px solid var(--vic-border);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.70rem;
+        color: var(--vic-text-muted);
+        text-align: center;
+    }}
+    .cmd-header {{
+        background-color: var(--vic-surface);
+        color: var(--vic-text);
+        border: 1px solid var(--vic-border);
+        border-left: 4px solid var(--vic-accent-solid);
+        border-radius: 10px;
+        padding: 12px 16px;
+        margin-bottom: 12px;
+        box-shadow: var(--vic-shadow);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 10px;
+    }}
+    .cmd-title {{
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        font-size: 1.15rem;
+        font-weight: 700;
+        letter-spacing: 0.05em;
+        color: var(--vic-text);
+        margin: 0;
+    }}
+    .cmd-pills {{
         display: flex;
         flex-wrap: wrap;
-        gap: 8px;
-    }
-    .pill {
+        gap: 6px;
+        align-items: center;
+    }}
+    .pill {{
         font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-        font-size: 0.74rem;
+        font-size: 0.72rem;
+        font-weight: 600;
         padding: 3px 9px;
-        border-radius: 4px;
-        border: 1px solid #334155;
-        background-color: #0b1220;
-        color: #cbd5e1;
-    }
-    .pill-green { border-color: #166534; color: #4ade80; background-color: #052e16; }
-    .pill-cyan  { border-color: #0e7490; color: #22d3ee; background-color: #082f49; }
-    .pill-amber { border-color: #92400e; color: #fbbf24; background-color: #271704; }
-    .pill-red   { border-color: #991b1b; color: #f87171; background-color: #2a0a0a; }
-    .proc-status-bar {
+        border-radius: 999px;
+        border: 1px solid var(--vic-border);
+        background-color: var(--vic-surface-alt);
+        color: var(--vic-text);
+        white-space: nowrap;
+    }}
+    .pill-green {{
+        border-color: var(--vic-success-border);
+        color: var(--vic-success-text);
+        background-color: var(--vic-success-bg);
+    }}
+    .pill-cyan {{
+        border-color: var(--vic-info-border);
+        color: var(--vic-info-text);
+        background-color: var(--vic-info-bg);
+    }}
+    .pill-amber {{
+        border-color: var(--vic-warn-border);
+        color: var(--vic-warn-text);
+        background-color: var(--vic-warn-bg);
+    }}
+    .pill-red {{
+        border-color: var(--vic-error-border);
+        color: var(--vic-error-text);
+        background-color: var(--vic-error-bg);
+    }}
+    .proc-status-bar {{
         font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
         font-size: 0.80rem;
-        background-color: #0f172a;
-        border: 1px solid #1e3a5f;
-        border-left: 3px solid #22c55e;
-        border-radius: 5px;
-        padding: 8px 12px;
-        margin-top: 8px;
-        color: #e2e8f0;
-    }
-    div[data-testid="stMetric"] {
-        background-color: #111827;
-        border: 1px solid #1f2937;
-        border-top: 2px solid #00e5ff;
+        line-height: 1.5;
+        background-color: var(--vic-surface);
+        border: 1px solid var(--vic-border);
+        border-left: 4px solid var(--vic-success-text);
         border-radius: 6px;
         padding: 10px 14px;
-    }
-    div[data-testid="stMetricValue"] {
-        color: #f8fafc;
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    }
-    .stTabs [data-baseweb="tab-list"] {
+        margin-top: 10px;
+        margin-bottom: 10px;
+        color: var(--vic-text);
+        box-shadow: var(--vic-shadow);
+    }}
+    .zone-item-card {{
+        display: flex;
+        align-items: center;
         gap: 8px;
-        background-color: #0f1623;
-        padding: 6px;
+        padding: 6px 10px;
         border-radius: 6px;
-        border: 1px solid #1e293b;
-    }
-    .stTabs [data-baseweb="tab"] {
-        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        background-color: var(--vic-surface);
+        color: var(--vic-text);
+        margin-top: 6px;
+        margin-bottom: 4px;
+        font-size: 0.80rem;
+        box-shadow: var(--vic-shadow);
+    }}
+    .chat-answer-card {{
+        background-color: var(--vic-surface);
+        color: var(--vic-text);
+        border: 1px solid var(--vic-border);
+        border-left: 4px solid var(--vic-accent-solid);
+        border-radius: 8px;
+        padding: 12px 16px;
+        margin: 8px 0 12px 0;
+        box-shadow: var(--vic-shadow);
+    }}
+    div[data-testid="stMetric"] {{
+        background-color: var(--vic-surface);
+        color: var(--vic-text);
+        border: 1px solid var(--vic-border);
+        border-top: 3px solid var(--vic-accent-solid);
+        border-radius: 8px;
+        padding: 12px 14px;
+        box-shadow: var(--vic-shadow);
+    }}
+    div[data-testid="stMetric"] [data-testid="stMetricLabel"] {{
+        color: var(--vic-text-muted);
+    }}
+    div[data-testid="stMetric"] [data-testid="stMetricValue"] {{
+        color: var(--vic-text);
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }}
+    .stTabs [data-baseweb="tab-list"] {{
+        gap: 6px;
+        background-color: var(--vic-surface);
+        padding: 6px;
+        border-radius: 8px;
+        border: 1px solid var(--vic-border);
+        box-shadow: var(--vic-shadow);
+        overflow-x: auto;
+    }}
+    .stTabs [data-baseweb="tab"] {{
         font-weight: 600;
-        color: #94a3b8;
-        border-radius: 4px;
-    }
-    .stTabs [aria-selected="true"] {
-        background-color: #082f49 !important;
-        color: #22d3ee !important;
-        border: 1px solid #0284c7 !important;
-    }
+        font-size: 0.90rem;
+        color: var(--vic-text-muted);
+        border-radius: 6px;
+        padding: 8px 14px;
+        white-space: nowrap;
+        border: 1px solid transparent;
+    }}
+    .stTabs [data-baseweb="tab"]:hover {{
+        background-color: var(--vic-surface-hover);
+        color: var(--vic-text);
+    }}
+    .stTabs [aria-selected="true"] {{
+        background-color: var(--vic-info-bg) !important;
+        color: var(--vic-info-text) !important;
+        border: 1px solid var(--vic-info-border) !important;
+    }}
+    .cmd-footer {{
+        margin-top: 32px;
+        padding-top: 14px;
+        border-top: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+        text-align: center;
+        font-family: Georgia, "Times New Roman", serif;
+        font-size: 0.80rem;
+        line-height: 1.55;
+        color: inherit;
+        opacity: 0.74;
+        letter-spacing: 0.02em;
+    }}
+    @media (max-width: 960px) {{
+        .cmd-title {{
+            font-size: 1.12rem;
+        }}
+        .pill {{
+            font-size: 0.70rem;
+            padding: 3px 8px;
+        }}
+    }}
 </style>
-""".replace("__BG_IMAGE_CSS__", _BG_IMAGE_CSS),
-    unsafe_allow_html=True,
-)
+"""
+
+
+st.markdown(_build_command_center_css(_resolve_ui_theme()), unsafe_allow_html=True)
 
 
 # ---------------------------------------------------------------------------
@@ -327,19 +512,43 @@ def _init_session_state(settings: Settings) -> None:
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
+    if st.session_state.get("canvas_tool_mode") not in ("draw", "parking_zone"):
+        st.session_state["canvas_tool_mode"] = "draw"
 
 
 def _reset_counting_line() -> None:
     reset_line_state(st.session_state)
 
 
-def _apply_diagonal_preset() -> None:
-    set_current_line(
-        st.session_state,
-        DIAGONAL_PRESET_LINE[0],
-        DIAGONAL_PRESET_LINE[1],
-        bump_epoch=True,
-    )
+_CROSSING_RADIO_LABELS = {
+    "a_to_b": "⤵️ Inbound (Across)",
+    "b_to_a": "⤴️ Outbound (Across)",
+}
+
+
+def _describe_crossing_arrow(direction_key: str) -> str:
+    """Describe the perpendicular green arrow crossing across the barrier line unambiguously."""
+    cur_a, cur_b = st.session_state.get("scene_line_current", ((0.05, 0.58), (0.95, 0.58)))
+    dx = float(cur_b[0]) - float(cur_a[0])
+    dy = float(cur_b[1]) - float(cur_a[1])
+    length = math.hypot(dx, dy)
+    if length < 1e-6:
+        nx, ny = 0.0, 1.0
+    else:
+        nx, ny = -dy / length, dx / length
+    vx, vy = (nx, ny) if direction_key == "a_to_b" else (-nx, -ny)
+
+    if abs(vy) >= 2.0 * abs(vx):
+        return "⬇️ Cross Down" if vy > 0 else "⬆️ Cross Up"
+    if abs(vx) >= 2.0 * abs(vy):
+        return "➡️ Cross Right" if vx > 0 else "⬅️ Cross Left"
+    if vy > 0 and vx > 0:
+        return "↘️ Cross Down-Right"
+    if vy > 0 and vx < 0:
+        return "↙️ Cross Down-Left"
+    if vy < 0 and vx > 0:
+        return "↗️ Cross Up-Right"
+    return "↖️ Cross Up-Left"
 
 
 def _queue_video_run() -> None:
@@ -400,9 +609,8 @@ def _render_interactive_preview(
     cur_a, cur_b = st.session_state["scene_line_current"]
     zones_count = len(st.session_state.get("scene_parking_zones") or [])
     st.caption(
-        f"Preview Detections (>= {st.session_state['scene_conf']:.2f}): {len(preview_dets)} vehicle(s) | "
-        f"Active Line: A({cur_a[0]:.2f}, {cur_a[1]:.2f}) → B({cur_b[0]:.2f}, {cur_b[1]:.2f}) | "
-        f"Parking Zones: {zones_count}"
+        f"🚗 {len(preview_dets)}  •  🎯 ≥ {st.session_state['scene_conf']:.2f}  •  "
+        f"📏 A({cur_a[0]:.2f}, {cur_a[1]:.2f}) | B({cur_b[0]:.2f}, {cur_b[1]:.2f})  •  🅿️ {zones_count}"
     )
 
 
@@ -453,14 +661,25 @@ _init_session_state(settings)
 ollama_ok, ollama_label = _check_ollama_status(settings.ollama_base_url, settings.ollama_model)
 
 # ---------------------------------------------------------------------------
-# Sidebar: Operating Mode, Source Selection & Stored Sessions
+# Sidebar: Structured Professional Command Rail
 # ---------------------------------------------------------------------------
-st.sidebar.markdown("### COMMAND INPUTS")
+st.sidebar.markdown(
+    """
+<div class="sb-brand">
+  <span class="sb-brand-title">🛰️ VIC · INPUTS</span>
+  <span class="sb-brand-dot">● READY</span>
+</div>
+""",
+    unsafe_allow_html=True,
+)
+st.sidebar.markdown('<div class="sb-section">🎛️ Mode</div>', unsafe_allow_html=True)
 operating_mode = st.sidebar.radio(
     "Operating Mode",
     options=["VIDEO MODE", "LIVE CAMERA MODE"],
+    format_func=lambda m: "🎬 Video" if m == "VIDEO MODE" else "📡 Live",
     key="operating_mode",
     horizontal=True,
+    label_visibility="collapsed",
 )
 
 selected_video_path: Optional[str] = None
@@ -470,12 +689,27 @@ if operating_mode == "VIDEO MODE":
         for p in ("data/sample_ua_detrac/detrac_1_MVI_20011/MVI_20011.mp4",)
         if Path(p).exists()
     ]
-    video_input_method = st.sidebar.radio("Video Source", ["Select Local Path", "Upload Video"])
+    st.sidebar.markdown('<div class="sb-section">📂 Source</div>', unsafe_allow_html=True)
+    video_input_method = st.sidebar.selectbox(
+        "Video Source",
+        options=["Select Local Path", "Upload Video"],
+        format_func=lambda v: "📁 Local Path" if v == "Select Local Path" else "📤 Upload File",
+        label_visibility="collapsed",
+    )
     if video_input_method == "Select Local Path":
         default_val = default_samples[0] if default_samples else ""
-        selected_video_path = st.sidebar.text_input("Video or Frame Dir Path", value=default_val)
+        selected_video_path = st.sidebar.text_input(
+            "Video or Frame Dir Path",
+            value=default_val,
+            placeholder="/path/to/video.mp4",
+            label_visibility="collapsed",
+        )
     else:
-        uploaded = st.sidebar.file_uploader("Upload MP4 / AVI / MOV", type=["mp4", "avi", "mov"])
+        uploaded = st.sidebar.file_uploader(
+            "Upload MP4 / AVI / MOV",
+            type=["mp4", "avi", "mov"],
+            label_visibility="collapsed",
+        )
         if uploaded is not None:
             upload_dir = Path("data/uploads")
             upload_dir.mkdir(parents=True, exist_ok=True)
@@ -485,38 +719,48 @@ if operating_mode == "VIDEO MODE":
                 dest.write_bytes(uploaded.getvalue())
                 st.session_state["last_uploaded_sig"] = upload_sig
             selected_video_path = str(dest)
+
+    if selected_video_path:
+        src_ok = Path(selected_video_path).exists()
+        st.sidebar.markdown(
+            f'<div class="sb-chip">{"✅" if src_ok else "⚠️"} {Path(selected_video_path).name}</div>',
+            unsafe_allow_html=True,
+        )
     sync_video_source_line(st.session_state, selected_video_path)
 else:
-    st.sidebar.markdown("#### Live Camera Configuration")
-    cam_type = st.sidebar.radio(
+    st.sidebar.markdown('<div class="sb-section">📡 Camera Feed</div>', unsafe_allow_html=True)
+    cam_type = st.sidebar.selectbox(
         "Camera Source Type",
         options=["Local Camera", "IP Webcam"],
+        format_func=lambda c: "📷 Local Camera" if c == "Local Camera" else "🌐 IP Webcam",
         key="live_cam_type",
+        label_visibility="collapsed",
     )
     if cam_type == "Local Camera":
-        st.sidebar.number_input("Camera Device Index", min_value=0, max_value=8, step=1, key="live_cam_index")
-        st.sidebar.caption("Note: macOS camera permissions may be required for Terminal / Python.")
+        st.sidebar.number_input(
+            "Camera Device Index",
+            min_value=0,
+            max_value=8,
+            step=1,
+            key="live_cam_index",
+            help="Device index (macOS camera permission may be required).",
+        )
     else:
         st.sidebar.text_input(
             "Stream URL (MJPEG / HTTP / RTSP)",
             key="live_ip_url",
             type="password",
             placeholder="http://192.168.1.50:8080/video",
-            help="Credentials in URLs are never written to SQLite or application logs.",
+            help="Credentials in URLs are never written to SQLite or logs.",
         )
         if st.session_state["live_ip_url"]:
-            st.sidebar.caption(f"Target: `{sanitize_stream_url(st.session_state['live_ip_url'])}`")
+            st.sidebar.markdown(
+                f'<div class="sb-chip">🔗 {sanitize_stream_url(st.session_state["live_ip_url"])}</div>',
+                unsafe_allow_html=True,
+            )
 
-    st.sidebar.number_input(
-        "Live Frame Cap (0 = continuous until Stop)",
-        min_value=0,
-        max_value=50000,
-        step=50,
-        key="live_max_frames",
-    )
-
-    col_c1, col_c2 = st.sidebar.columns(2)
-    if col_c1.button("Test Connection", width="stretch"):
+    col_c1, col_c2 = st.sidebar.columns([1.2, 1.0])
+    if col_c1.button("Test Connection", icon=":material/sensors:", width="stretch"):
         mode_key = "local_camera" if cam_type == "Local Camera" else "ip_camera"
         ok, msg, frame, meta = probe_live_camera_connection(
             mode=mode_key,
@@ -528,20 +772,31 @@ else:
         st.session_state["live_status_msg"] = msg
         st.session_state["live_preview_frame"] = frame
         st.session_state["live_preview_meta"] = meta
+    with col_c2.popover("Cap", icon=":material/tune:", width="stretch"):
+        st.number_input(
+            "Live Frame Cap (0 = continuous until Stop)",
+            min_value=0,
+            max_value=50000,
+            step=50,
+            key="live_max_frames",
+        )
 
     if st.session_state["live_connected"]:
-        st.sidebar.success(st.session_state["live_status_msg"])
+        st.sidebar.success(f"✅ {st.session_state['live_status_msg']}")
     elif st.session_state["live_status_msg"] != "Not connected":
-        st.sidebar.warning(st.session_state["live_status_msg"])
+        st.sidebar.warning(f"⚠️ {st.session_state['live_status_msg']}")
 
-st.sidebar.markdown("---")
-st.sidebar.markdown("### STORED SESSIONS")
+st.sidebar.markdown('<div class="sb-section">🗂️ Sessions</div>', unsafe_allow_html=True)
 sessions = analytics_svc.list_sessions_summary()
 if sessions:
     labels = {
-        s["session_id"]: f"#{s['session_id']} — {s['session_name']} [{s['status']}] ({s['processed_frames']}f)"
+        s["session_id"]: (
+            f"#{s['session_id']} · {s['session_name']} · "
+            f"{'✅' if s['status'] == 'completed' else '⏸️'} {s['processed_frames']}f"
+        )
         for s in sessions
     }
+    session_map = {s["session_id"]: s for s in sessions}
     session_ids = list(labels.keys())
     default_idx = 0
     if st.session_state.get("active_session_id") in session_ids:
@@ -551,43 +806,64 @@ if sessions:
         options=session_ids,
         index=default_idx,
         format_func=lambda sid: labels[sid],
+        label_visibility="collapsed",
+        help="Switch active database session for Analytics, Tracks & Chatbot.",
     )
     st.session_state["active_session_id"] = chosen_id
+    sel_meta = session_map.get(chosen_id)
+    if sel_meta:
+        with st.sidebar.popover("Session Info", icon=":material/info:", width="stretch"):
+            st.json(sel_meta)
 else:
-    st.sidebar.info("No stored sessions yet.")
+    st.sidebar.caption("— No sessions recorded —")
+
+st.sidebar.markdown(
+    '<div class="sb-footer">YOLO11n · ByteTrack · SQLite WAL</div>',
+    unsafe_allow_html=True,
+)
 
 active_sid = st.session_state.get("active_session_id")
 
 # ---------------------------------------------------------------------------
-# Command Center Status Header
+# Compact Executive Command Header + Engine Specs Popover
 # ---------------------------------------------------------------------------
-active_session_label = f"SESSION #{active_sid}" if active_sid is not None else "NO SESSION"
+active_session_label = f"🗂️ SESSION #{active_sid}" if active_sid is not None else "⏳ NO SESSION"
 llm_pill_cls = "pill-green" if ollama_ok else "pill-amber"
+llm_icon = "🤖" if ollama_ok else "⚡"
 mode_pill_cls = "pill-cyan" if operating_mode == "VIDEO MODE" else "pill-amber"
+mode_icon = "🎬" if operating_mode == "VIDEO MODE" else "📡"
 live_badge = (
-    '<span class="pill pill-red">LIVE STREAM ACTIVE</span>'
+    '<span class="pill pill-red">🔴 LIVE</span>'
     if st.session_state["live_monitoring_active"]
     else ""
 )
 
-st.markdown(
-    f"""
+hdr_main, hdr_pop = st.columns([6.0, 1.0], gap="small")
+with hdr_main:
+    st.markdown(
+        f"""
 <div class="cmd-header">
-  <div class="cmd-title">VEHICLE INTELLIGENCE COMMAND CENTER</div>
+  <div class="cmd-title">🛰️ VEHICLE INTELLIGENCE COMMAND CENTER</div>
   <div class="cmd-pills">
-    <span class="pill pill-green">SYSTEM: OPERATIONAL</span>
-    <span class="pill {mode_pill_cls}">MODE: {operating_mode}</span>
+    <span class="pill pill-green">🟢 SYSTEM: OPERATIONAL</span>
+    <span class="pill {mode_pill_cls}">{mode_icon} MODE: {operating_mode}</span>
     <span class="pill pill-cyan">{active_session_label}</span>
-    <span class="pill pill-green">DETECTOR: {Path(settings.detector_model_path).name}</span>
-    <span class="pill pill-green">TRACKER: BYTETRACK</span>
-    <span class="pill pill-green">DB: SQLITE WAL</span>
-    <span class="pill {llm_pill_cls}">LLM: {ollama_label}</span>
+    <span class="pill {llm_pill_cls}">{llm_icon} LLM: {ollama_label}</span>
     {live_badge}
   </div>
 </div>
 """,
-    unsafe_allow_html=True,
-)
+        unsafe_allow_html=True,
+    )
+with hdr_pop:
+    with st.popover("Specs", icon=":material/tune:", width="stretch", help="View active engine stack"):
+        st.markdown(
+            f"- 🎯 `DETECTOR: {Path(settings.detector_model_path).name}`\n"
+            "- 🧭 `TRACKER: BYTETRACK`\n"
+            "- 🗄️ `DB: SQLITE WAL`\n"
+            f"- 🎯 `Conf: {st.session_state['scene_conf']:.2f}`\n"
+            f"- ⏱️ `Dwell: {st.session_state['scene_park_thresh']:.1f}s`"
+        )
 
 # ---------------------------------------------------------------------------
 # Main 4-Tab Navigation (Scene Setup MUST be first)
@@ -600,44 +876,51 @@ tab_setup, tab_analytics, tab_events, tab_chat = st.tabs(
 # TAB 1 — SCENE SETUP (First-Frame Preview + In-Place Video Processing)
 # ===========================================================================
 with tab_setup:
-    col_ctrl, col_prev = st.columns([1.05, 1.65], gap="large")
+    col_ctrl, col_prev = st.columns([0.95, 1.9], gap="large")
 
     with col_ctrl:
-        st.subheader("COUNTING LINE EDITOR")
-        st.caption("Draw a line across the road. Drag its endpoints to adjust the counting boundary.")
+        hdr_c1, hdr_c2 = st.columns([4, 1], gap="small")
+        hdr_c1.markdown("#### 🎛️ Scene Controls")
+        with hdr_c2.popover("", icon=":material/help_outline:", help="Tool & crossing guide", width="stretch"):
+            st.markdown(
+                "- `╱` **Counting Line:** Drag *across* road lanes; drag line or `A`/`B` anytime to adjust.\n"
+                "- `⊥` **Green Arrow:** Shows which perpendicular crossing flow increments count.\n"
+                "- `▢` **Parking Box:** Select `▢ Parking Box`, then drag rectangles over bays."
+            )
 
         st.radio(
             "Canvas Interaction Mode",
-            options=["draw", "move", "parking_zone"],
+            options=["draw", "parking_zone"],
             format_func=lambda m: (
-                "Draw Line (click & drag to draw, or drag A/B)"
-                if m == "draw"
-                else (
-                    "Move Line (drag line or A/B handles)"
-                    if m == "move"
-                    else "Parking Zones (draw, resize & move rectangles)"
-                )
+                "╱ Counting Line" if m == "draw" else "▢ Parking Box"
             ),
             key="canvas_tool_mode",
+            horizontal=True,
+            label_visibility="collapsed",
+            help="╱ Drag across lanes to draw line • ▢ Drag rectangle for parking bay",
         )
 
-        btn_reset, btn_diag = st.columns(2)
-        btn_reset.button("Reset Line", on_click=_reset_counting_line, width="stretch")
-        btn_diag.button("Diagonal Preset", on_click=_apply_diagonal_preset, width="stretch")
+        st.button(
+            "Reset Line",
+            icon=":material/restart_alt:",
+            on_click=_reset_counting_line,
+            width="stretch",
+        )
 
         st.caption(
-            f"Active Line: `A({st.session_state['scene_line_ax']:.2f}, {st.session_state['scene_line_ay']:.2f})` → "
+            f"📏 `A({st.session_state['scene_line_ax']:.2f}, {st.session_state['scene_line_ay']:.2f})` | "
             f"`B({st.session_state['scene_line_bx']:.2f}, {st.session_state['scene_line_by']:.2f})`"
         )
 
-        with st.expander("PARKING ZONE EDITOR", expanded=False):
-            st.caption("Switch mode to 'Parking Zones' above and drag on the preview to create, resize, or move ROIs.")
+        with st.expander("PARKING ZONE EDITOR", expanded=False, icon=":material/local_parking:"):
+            st.caption("▢ Switch to **Parking Box** above → drag rectangle on preview.")
             pz_list = list(st.session_state.get("scene_parking_zones") or [])
             pz_sel = st.session_state.get("scene_selected_zone_id")
 
             col_pz1, col_pz2 = st.columns(2)
             if col_pz1.button(
-                "Delete Selected Zone",
+                "Delete",
+                icon=":material/delete:",
                 disabled=(pz_sel is None),
                 width="stretch",
             ):
@@ -645,6 +928,7 @@ with tab_setup:
                     st.rerun()
             if col_pz2.button(
                 "Clear All Zones",
+                icon=":material/clear_all:",
                 disabled=(len(pz_list) == 0),
                 width="stretch",
             ):
@@ -656,15 +940,14 @@ with tab_setup:
                     zid = str(z["id"])
                     zcolor = str(z.get("color", "#f59e0b"))
                     is_sel = zid == pz_sel
-                    border_style = f"2px solid {zcolor}" if is_sel else "1px solid #334155"
+                    border_style = f"2px solid {zcolor}" if is_sel else "1px solid var(--vic-border)"
                     st.markdown(
-                        f"<div style='display:flex;align-items:center;gap:8px;padding:3px 8px;"
-                        f"border-radius:4px;border:{border_style};background:#0b1220;margin-top:4px;'>"
+                        f"<div class='zone-item-card' style='border:{border_style};'>"
                         f"<span style='width:10px;height:10px;border-radius:2px;background:{zcolor};"
-                        f"display:inline-block;'></span>"
-                        f"<span style='font-size:0.78rem;color:#e2e8f0;'><b>{z['name']}</b> "
+                        f"display:inline-block;flex-shrink:0;'></span>"
+                        f"<span><b>{z['name']}</b> "
                         f"({z['x1']:.2f},{z['y1']:.2f})→({z['x2']:.2f},{z['y2']:.2f})"
-                        f"{' [SELECTED]' if is_sel else ''}</span></div>",
+                        f"{' ★' if is_sel else ''}</span></div>",
                         unsafe_allow_html=True,
                     )
                     c_name, c_sel, c_del = st.columns([2.2, 0.8, 0.8])
@@ -677,26 +960,29 @@ with tab_setup:
                     if new_zname.strip() and new_zname.strip() != str(z["name"]):
                         if rename_parking_zone(st.session_state, zid, new_zname.strip(), bump_epoch=True):
                             st.rerun()
-                    if c_sel.button("Sel", key=f"pz_sel_{zid}", width="stretch"):
+                    if c_sel.button("🎯", key=f"pz_sel_{zid}", help="Select zone", width="stretch"):
                         st.session_state["scene_selected_zone_id"] = zid
                         st.session_state["scene_line_epoch"] = int(st.session_state.get("scene_line_epoch", 0)) + 1
                         st.rerun()
-                    if c_del.button("Del", key=f"pz_del_{zid}", width="stretch"):
+                    if c_del.button("🗑️", key=f"pz_del_{zid}", help="Delete zone", width="stretch"):
                         delete_parking_zone(st.session_state, zid, bump_epoch=True)
                         st.rerun()
             else:
-                st.caption("No parking zones configured. Draw rectangles directly on the preview to monitor parking.")
+                st.caption("No zones configured.")
 
-        st.markdown("**SELECT COUNTING DIRECTION**")
+        st.markdown("**⊥ Crossing Direction**")
         st.radio(
             "Active Flow Direction to Count",
             options=["a_to_b", "b_to_a"],
-            format_func=lambda d: DIRECTION_DISPLAY_LABELS[d],
+            format_func=lambda d: _CROSSING_RADIO_LABELS[d],
             key="scene_direction",
-            help="Opposite-direction vehicles remain detected and tracked, but only the selected direction increments the primary line count.",
+            horizontal=True,
+            label_visibility="collapsed",
+            help="Draw the barrier across traffic. Vehicles crossing in the green arrow direction increment count.",
         )
+        st.caption(f"🎯 Active Green Arrow: **{_describe_crossing_arrow(str(st.session_state['scene_direction']))}** (perpendicular across line)")
 
-        with st.expander("DETECTOR & TEMPORAL PROCESSING PARAMETERS", expanded=False):
+        with st.expander("DETECTOR & TEMPORAL PROCESSING PARAMETERS", expanded=False, icon=":material/tune:"):
             st.slider("Detection Confidence Threshold", 0.15, 0.85, step=0.05, key="scene_conf")
             st.slider(
                 "Parking Stationary Duration Threshold (sec)",
@@ -704,7 +990,7 @@ with tab_setup:
                 30.0,
                 step=0.5,
                 key="scene_park_thresh",
-                help="Temporal processing setting: vehicles stationary inside a parking ROI for at least this duration are classified as potentially_parked.",
+                help="Minimum dwell duration inside a parking ROI to flag stationary vehicles.",
             )
             st.slider(
                 "Parking Stationary Radius (px)",
@@ -712,18 +998,13 @@ with tab_setup:
                 30.0,
                 step=1.0,
                 key="scene_park_radius",
-                help="Temporal jitter tolerance for stationary dwell tracking.",
+                help="Pixel jitter tolerance for stationary dwell tracking.",
             )
             if operating_mode == "VIDEO MODE":
-                st.number_input("Max Frames to Process (0 = full video)", min_value=0, max_value=50000, step=25, key="scene_max_frames")
-
-        st.info(
-            "Static preview shows live detector confidence filtering, line endpoints A/B, direction arrows, and configured ROIs. "
-            "Parking status requires temporal dwell across multiple frames and is never fabricated from a single frame."
-        )
+                st.number_input("🎞️ Max Frames (0 = full)", min_value=0, max_value=50000, step=25, key="scene_max_frames")
 
     with col_prev:
-        st.subheader("Live Scene Preview")
+        st.markdown("#### 📹 Scene Viewport")
         scene_cfg = _build_scene_config()
 
         if operating_mode == "VIDEO MODE":
@@ -734,7 +1015,7 @@ with tab_setup:
             if run_requested and not st.session_state["video_processing_active"]:
                 st.session_state["video_run_requested"] = False
                 if not selected_video_path or not Path(selected_video_path).exists():
-                    st.error("Please select a valid video path first.")
+                    st.error("Select a valid video source in the sidebar.")
                 else:
                     commit_line_state(st.session_state)
                     scene_cfg = _build_scene_config()
@@ -748,10 +1029,10 @@ with tab_setup:
                     processing_progress_slot = st.empty()
 
                     preview_caption_slot.caption(
-                        f"Processing: `{Path(selected_video_path).name}` | "
-                        f"Direction: `{DIRECTION_DISPLAY_LABELS[scene_cfg.counting_direction]}` | "
-                        f"Conf: `{scene_cfg.detector_confidence:.2f}` | "
-                        f"Parking Dwell: `{scene_cfg.parking_threshold_sec:.1f}s`"
+                        f"⚙️ `{Path(selected_video_path).name}`  •  "
+                        f"`{_describe_crossing_arrow(scene_cfg.counting_direction)}`  •  "
+                        f"🎯 `{scene_cfg.detector_confidence:.2f}`  •  "
+                        f"⏱️ `{scene_cfg.parking_threshold_sec:.1f}s`"
                     )
 
                     last_ui_ts = {"t": 0.0}
@@ -766,18 +1047,18 @@ with tab_setup:
                             last_ui_ts["t"] = now
                             preview_media_slot.image(
                                 _encode_preview_jpeg(annotated_bgr, max_width=720, quality=80),
-                                caption=f"Processing Frame {frame_idx}" + (f" / {total_f}" if total_f > 0 else ""),
+                                caption=f"🎞️ {frame_idx}" + (f"/{total_f}" if total_f > 0 else ""),
                                 width="stretch",
                             )
                             pct = (100.0 * frame_idx / total_f) if total_f > 0 else 0.0
                             processing_status_slot.markdown(
                                 f"""
                                 <div class="proc-status-bar">
-                                  <b>STATUS:</b> PROCESSING &nbsp;|&nbsp;
-                                  <b>FRAME:</b> {frame_idx}{f'/{total_f}' if total_f > 0 else ''} ({pct:.1f}%) &nbsp;|&nbsp;
-                                  <b>SPEED:</b> {stats.get('processing_fps', 0.0):.1f} FPS &nbsp;|&nbsp;
-                                  <b>VEHICLES:</b> {stats.get('unique_vehicles', 0)} &nbsp;|&nbsp;
-                                  <b>COUNT ({DIRECTION_DISPLAY_LABELS[scene_cfg.counting_direction]}):</b> {stats.get('selected_count', 0)}
+                                  <b>▶ PROCESSING</b> &nbsp;•&nbsp;
+                                  🎞️ {frame_idx}{f'/{total_f}' if total_f > 0 else ''} ({pct:.1f}%) &nbsp;•&nbsp;
+                                  ⚡ {stats.get('processing_fps', 0.0):.1f} FPS &nbsp;•&nbsp;
+                                  🚗 {stats.get('unique_vehicles', 0)} &nbsp;•&nbsp;
+                                  ✓ {stats.get('selected_count', 0)}
                                 </div>
                                 """,
                                 unsafe_allow_html=True,
@@ -829,34 +1110,34 @@ with tab_setup:
             elif completed_run is not None and completed_run.get("config_signature") == current_sig:
                 a = completed_run["analytics"]
                 st.caption(
-                    f"Completed Session #{completed_run['session_id']} | "
-                    f"Source: `{Path(a.get('video_path', '')).name}` | "
-                    f"Direction: `{completed_run['direction_label']}`"
+                    f"✅ Session `#{completed_run['session_id']}`  •  "
+                    f"📄 `{Path(a.get('video_path', '')).name}`  •  "
+                    f"🧭 `{completed_run['direction_label']}`"
                 )
                 if completed_run.get("final_frame_jpeg") is not None:
                     st.image(
                         completed_run["final_frame_jpeg"],
-                        caption=f"Session #{completed_run['session_id']} — Final Processed Frame",
+                        caption=f"Final Frame · Session #{completed_run['session_id']}",
                         width="stretch",
                     )
                 st.markdown(
                     f"""
                     <div class="proc-status-bar">
-                      <b>STATUS:</b> {completed_run['status']} &nbsp;|&nbsp;
-                      <b>SESSION:</b> #{completed_run['session_id']} &nbsp;|&nbsp;
-                      <b>FRAMES:</b> {a.get('processed_frames', 0)} &nbsp;|&nbsp;
-                      <b>SPEED:</b> {completed_run['processing_fps']:.1f} FPS &nbsp;|&nbsp;
-                      <b>VEHICLES:</b> {a.get('total_vehicles_detected', 0)} &nbsp;|&nbsp;
-                      <b>COUNT ({completed_run['direction_label']}):</b> {a.get('total_vehicles_passed', 0)}
+                      <b>✅ {completed_run['status']}</b> &nbsp;•&nbsp;
+                      #{completed_run['session_id']} &nbsp;•&nbsp;
+                      🎞️ {a.get('processed_frames', 0)}f &nbsp;•&nbsp;
+                      ⚡ {completed_run['processing_fps']:.1f} FPS &nbsp;•&nbsp;
+                      🚗 {a.get('total_vehicles_detected', 0)} &nbsp;•&nbsp;
+                      ✓ {a.get('total_vehicles_passed', 0)}
                     </div>
                     """,
                     unsafe_allow_html=True,
                 )
                 vid_out = completed_run.get("annotated_video_path")
                 if vid_out and Path(vid_out).exists():
-                    st.markdown("**Processed Video Replay (Saved MP4)**")
+                    st.markdown("**🎬 Processed Replay**")
                     st.video(_resolve_replay_video_source(vid_out), format="video/mp4")
-                if st.button("Return to Interactive Counting Line Editor"):
+                if st.button("Edit Scene", icon=":material/edit:"):
                     _release_active_replay()
                     st.session_state["completed_video_run"] = None
                     st.rerun()
@@ -869,10 +1150,8 @@ with tab_setup:
                             str(src_p), mtime, settings.video_default_fps
                         )
                         st.caption(
-                            f"Source: `{src_p.name}` | "
-                            f"Resolution: `{preview_meta.width}x{preview_meta.height}` | "
-                            f"FPS: `{preview_meta.fps:.2f}` | "
-                            f"Direction: `{DIRECTION_DISPLAY_LABELS[scene_cfg.counting_direction]}`"
+                            f"📄 `{src_p.name}`  •  📐 `{preview_meta.width}x{preview_meta.height}`  •  "
+                            f"🎞️ `{preview_meta.fps:.2f} fps`  •  `{_describe_crossing_arrow(scene_cfg.counting_direction)}`"
                         )
                         _render_interactive_preview(
                             preview_frame=preview_frame,
@@ -883,18 +1162,23 @@ with tab_setup:
                     except Exception as exc:
                         st.error(f"Failed to read first frame: {exc}")
                 else:
-                    st.warning("Select or upload a valid video file in the sidebar to preview the first frame.")
+                    st.warning("Select or upload a video in the sidebar to preview.")
 
-            st.markdown("---")
-            btn_proc, btn_stop_vid = st.columns([3, 1])
+            btn_proc, btn_stop_vid = st.columns([3.2, 1])
             btn_proc.button(
                 "Confirm Configuration & Process Full Video",
+                icon=":material/play_arrow:",
                 type="primary",
                 on_click=_queue_video_run,
                 disabled=bool(st.session_state["video_processing_active"]),
                 width="stretch",
             )
-            if btn_stop_vid.button("Stop", width="stretch", disabled=not bool(st.session_state["video_processing_active"])):
+            if btn_stop_vid.button(
+                "Stop",
+                icon=":material/stop:",
+                width="stretch",
+                disabled=not bool(st.session_state["video_processing_active"]),
+            ):
                 st.session_state["video_stop_requested"] = True
 
         else:
@@ -909,14 +1193,15 @@ with tab_setup:
             btn_start, btn_stop = st.columns(2)
             start_clicked = btn_start.button(
                 "Start Live Monitoring",
+                icon=":material/sensors:",
                 type="primary",
                 disabled=bool(st.session_state["live_monitoring_active"]),
                 width="stretch",
             )
-            if btn_stop.button("Stop Live Monitoring", width="stretch"):
+            if btn_stop.button("Stop Live Monitoring", icon=":material/stop:", width="stretch"):
                 st.session_state["live_stop_requested"] = True
                 st.session_state["live_monitoring_active"] = False
-                st.warning("Stop signal queued.")
+                st.warning("⏸️ Stop signal queued.")
 
             if start_clicked and not st.session_state["live_monitoring_active"]:
                 commit_line_state(st.session_state)
@@ -952,14 +1237,14 @@ with tab_setup:
                             processing_status_slot.markdown(
                                 f"""
                                 <div class="proc-status-bar">
-                                  <b>STATUS:</b> LIVE STREAM &nbsp;|&nbsp;
-                                  <b>SESSION:</b> #{stats['session_id']} &nbsp;|&nbsp;
-                                  <b>FRAME:</b> {stats['frame_index']} &nbsp;|&nbsp;
-                                  <b>SPEED:</b> {stats.get('processing_fps', 0.0):.1f} FPS &nbsp;|&nbsp;
-                                  <b>VEHICLES:</b> {stats['unique_vehicles']} &nbsp;|&nbsp;
-                                  <b>COUNT:</b> {stats['selected_count']} &nbsp;|&nbsp;
-                                  <b>INSIDE:</b> {stats['inside']} &nbsp;|&nbsp;
-                                  <b>PARKED:</b> {stats['parked']}
+                                  <b>🔴 LIVE</b> &nbsp;•&nbsp;
+                                  #{stats['session_id']} &nbsp;•&nbsp;
+                                  🎞️ {stats['frame_index']} &nbsp;•&nbsp;
+                                  ⚡ {stats.get('processing_fps', 0.0):.1f} FPS &nbsp;•&nbsp;
+                                  🚗 {stats['unique_vehicles']} &nbsp;•&nbsp;
+                                  ✓ {stats['selected_count']} &nbsp;•&nbsp;
+                                  🏠 {stats['inside']} &nbsp;•&nbsp;
+                                  🅿️ {stats['parked']}
                                 </div>
                                 """,
                                 unsafe_allow_html=True,
@@ -976,8 +1261,8 @@ with tab_setup:
                     st.session_state["active_session_id"] = result.session_id
                     st.session_state["last_snapshots"] = result.snapshot_paths
                     st.success(
-                        f"Live Session #{result.session_id} finished ({result.status}) — "
-                        f"{result.analytics.get('processed_frames', 0)} frames persisted to SQLite."
+                        f"✅ Live Session #{result.session_id} ({result.status}) · "
+                        f"{result.analytics.get('processed_frames', 0)}f saved."
                     )
                 except Exception as exc:
                     st.error(f"Live camera error: {sanitize_stream_url(str(exc))}")
@@ -988,10 +1273,8 @@ with tab_setup:
                     st.session_state["live_stop_requested"] = False
             elif preview_frame is not None and preview_meta is not None:
                 preview_caption_slot.caption(
-                    f"Source: `{preview_meta.source_path}` | "
-                    f"Resolution: `{preview_meta.width}x{preview_meta.height}` | "
-                    f"FPS: `{preview_meta.fps:.2f}` | "
-                    f"Direction: `{DIRECTION_DISPLAY_LABELS[scene_cfg.counting_direction]}`"
+                    f"📡 `{preview_meta.source_path}`  •  📐 `{preview_meta.width}x{preview_meta.height}`  •  "
+                    f"🎞️ `{preview_meta.fps:.2f} fps`  •  `{_describe_crossing_arrow(scene_cfg.counting_direction)}`"
                 )
                 _render_interactive_preview(
                     preview_frame=preview_frame,
@@ -1000,142 +1283,141 @@ with tab_setup:
                     canvas_key="live_scene_canvas",
                 )
             else:
-                preview_media_slot.info(
-                    "In LIVE CAMERA MODE, click **Test Connection** in the sidebar to capture a live preview frame."
-                )
+                preview_media_slot.info("📡 Click **Test Connection** in the sidebar to preview live feed.")
 
 # ===========================================================================
 # TAB 2 — ANALYTICS OVERVIEW
 # ===========================================================================
 with tab_analytics:
     if active_sid is None:
-        st.info("Select or process a video/camera session to inspect analytics.")
+        st.info("📊 Select or process a session in the sidebar.")
     else:
         m = analytics_svc.get_session_analytics(active_sid)
         if not m.get("available"):
             st.warning(m.get("reason", "Session unavailable"))
         else:
-            st.markdown(
-                f"**Session #{m['session_id']} — `{m['session_name']}`** | "
-                f"Source Type: `{m['source_type']}` | Counting Mode: `{m['selected_direction_label']}` | "
-                f"Status: `{m['status']}`"
+            a_top, a_cfg = st.columns([5.2, 1.0], gap="small")
+            a_top.caption(
+                f"🗂️ `#{m['session_id']}` `{m['session_name']}`  •  "
+                f"{'🎬' if m['source_type'] == 'video' else '📡'} `{m['source_type']}`  •  "
+                f"🧭 `{m['selected_direction_label']}`  •  `{m['status']}`"
             )
-            c1, c2, c3, c4, c5, c6 = st.columns(6)
-            c1.metric("Unique Vehicles", m["total_vehicles_detected"])
-            c2.metric("Selected Dir Count", m["total_vehicles_passed"])
-            c3.metric("Opposite Info Count", m["opposite_direction_count"])
-            c4.metric("Entries / Exits", f"{m['total_entries']} / {m['total_exits']}")
-            c5.metric("Currently Inside", m["vehicles_currently_inside"])
-            c6.metric("Potentially Parked", m["currently_parked_count"])
-
-            col_l, col_r = st.columns(2)
-            with col_l:
-                st.subheader(f"Counted Vehicles ({m['selected_direction_label']})")
-                st.bar_chart(
-                    pd.Series(m["passed_by_category"])
-                    if m["passed_by_category"]
-                    else pd.Series({"none": 0})
-                )
-            with col_r:
-                st.subheader("All Tracked Unique Vehicles by Category")
-                st.bar_chart(
-                    pd.Series(m["detected_by_category"])
-                    if m["detected_by_category"]
-                    else pd.Series({"none": 0})
-                )
-
-            if m.get("van_note"):
-                st.info(m["van_note"])
-
-            with st.expander("Stored Session Configuration Audit"):
+            with a_cfg.popover("Config", icon=":material/settings:", width="stretch"):
                 st.json(m.get("session_config", {}))
 
+            c1, c2, c3, c4, c5, c6 = st.columns(6)
+            c1.metric("🚗 Unique", m["total_vehicles_detected"], help="Total distinct tracked vehicles")
+            c2.metric("✓ Passed", m["total_vehicles_passed"], help=f"Counted in {m['selected_direction_label']}")
+            c3.metric("⇄ Opposite", m["opposite_direction_count"], help="Tracked crossings in opposite flow")
+            c4.metric("⤵️ In / Out", f"{m['total_entries']} / {m['total_exits']}", help="Monitored zone entries / exits")
+            c5.metric("🏠 Inside", m["vehicles_currently_inside"], help="Vehicles currently inside monitored zone")
+            c6.metric("🅿️ Parked", m["currently_parked_count"], help="Stationary vehicles flagged as potentially parked")
+
             snaps = st.session_state.get("last_snapshots") or []
-            if snaps:
-                st.subheader("Annotated Session Snapshots")
+            view_opts = ["📊 Category Charts", "📸 Snapshots"] if snaps else ["📊 Category Charts"]
+            ana_view = st.segmented_control(
+                "Analytics View",
+                options=view_opts,
+                default=view_opts[0],
+                label_visibility="collapsed",
+            )
+            if ana_view == "📸 Snapshots" and snaps:
                 cols = st.columns(min(3, len(snaps)))
                 for col, sp in zip(cols, snaps):
                     if Path(sp).exists():
                         col.image(sp, caption=Path(sp).name, width="stretch")
+            else:
+                col_l, col_r = st.columns(2)
+                with col_l:
+                    st.caption(f"✓ Counted ({m['selected_direction_label']})")
+                    st.bar_chart(
+                        pd.Series(m["passed_by_category"])
+                        if m["passed_by_category"]
+                        else pd.Series({"none": 0})
+                    )
+                with col_r:
+                    st.caption("🚗 Tracked by Category (Both Flows)")
+                    st.bar_chart(
+                        pd.Series(m["detected_by_category"])
+                        if m["detected_by_category"]
+                        else pd.Series({"none": 0})
+                    )
+
+            if m.get("van_note"):
+                st.caption(f"ℹ️ {m['van_note']}")
 
 # ===========================================================================
 # TAB 3 — TRACKS & EVENTS
 # ===========================================================================
 with tab_events:
     if active_sid is None:
-        st.info("No active session selected.")
+        st.info("📋 No session selected.")
     else:
-        st.subheader("All Tracked Vehicles (Both Directions)")
-        vehs = repo.get_session_vehicles(active_sid)
-        st.dataframe(
-            [
-                {
-                    "track_id": v.track_id,
-                    "category": v.primary_category,
-                    "first_frame": v.first_seen_frame,
-                    "last_frame": v.last_seen_frame,
-                    "max_conf": round(v.max_confidence, 3),
-                }
-                for v in vehs
-            ],
-            width="stretch",
+        ev_bar1, ev_bar2 = st.columns([3.5, 1.3], gap="small")
+        ev_view = ev_bar1.segmented_control(
+            "Log Table View",
+            options=["🚗 Vehicles", "🔢 Counting", "🅿️ Parking", "🚪 Entry / Exit"],
+            default="🚗 Vehicles",
+            label_visibility="collapsed",
+        )
+        cat_filter = ev_bar2.selectbox(
+            "Filter Category",
+            options=["All", "car", "truck", "bus", "motorcycle"],
+            format_func=lambda c: "🏷️ All Categories" if c == "All" else f"🏷️ {c}",
+            label_visibility="collapsed",
         )
 
-        e1, e2, e3 = st.columns(3)
-        with e1:
-            st.subheader("Counting Events")
-            ce = repo.get_counting_events(active_sid)
-            st.dataframe(
-                [
-                    {
-                        "track_id": e.track_id,
-                        "category": e.category,
-                        "dir": e.direction,
-                        "frame": e.frame_index,
-                    }
-                    for e in ce
-                ],
-                width="stretch",
-            )
-        with e2:
-            st.subheader("Parking Status Log")
-            pe = repo.get_parking_events(active_sid)
-            st.dataframe(
-                [
-                    {
-                        "track_id": e.track_id,
-                        "status": e.status,
-                        "dur_s": round(e.stationary_duration_sec, 1),
-                        "frame": e.frame_index,
-                    }
-                    for e in pe
-                ],
-                width="stretch",
-            )
-        with e3:
-            st.subheader("Entry / Exit Log")
-            ee = repo.get_entry_exit_events(active_sid)
-            st.dataframe(
-                [
-                    {
-                        "track_id": e.track_id,
-                        "event": e.event_type,
-                        "dir": e.movement_direction,
-                        "frame": e.frame_index,
-                    }
-                    for e in ee
-                ],
-                width="stretch",
-            )
+        if ev_view == "🔢 Counting":
+            rows = [
+                {
+                    "Track": e.track_id,
+                    "Category": e.category,
+                    "Direction": e.direction,
+                    "Frame": e.frame_index,
+                }
+                for e in repo.get_counting_events(active_sid)
+                if cat_filter == "All" or e.category == cat_filter
+            ]
+        elif ev_view == "🅿️ Parking":
+            rows = [
+                {
+                    "Track": e.track_id,
+                    "Status": e.status,
+                    "Dwell (s)": round(e.stationary_duration_sec, 1),
+                    "Frame": e.frame_index,
+                }
+                for e in repo.get_parking_events(active_sid)
+            ]
+        elif ev_view == "🚪 Entry / Exit":
+            rows = [
+                {
+                    "Track": e.track_id,
+                    "Event": e.event_type,
+                    "Direction": e.movement_direction,
+                    "Frame": e.frame_index,
+                }
+                for e in repo.get_entry_exit_events(active_sid)
+            ]
+        else:
+            rows = [
+                {
+                    "Track": v.track_id,
+                    "Category": v.primary_category,
+                    "First Frame": v.first_seen_frame,
+                    "Last Frame": v.last_seen_frame,
+                    "Confidence": round(v.max_confidence, 3),
+                }
+                for v in repo.get_session_vehicles(active_sid)
+                if cat_filter == "All" or v.primary_category == cat_filter
+            ]
+
+        st.caption(f"📋 `{len(rows)}` record(s)")
+        st.dataframe(rows, width="stretch", hide_index=True)
 
 # ===========================================================================
 # TAB 4 — CONVERSATIONAL CHATBOT
 # ===========================================================================
 with tab_chat:
-    st.subheader("Database-Grounded Traffic Analytics Chatbot")
-    st.caption("Queries SQLite session records deterministically without reprocessing video or opening live streams.")
-    use_llm = st.checkbox("Use Local Ollama LLM Synthesis (falls back deterministically if offline)", value=True)
-
     sample_qs = [
         "How many cars have passed the camera?",
         "How many trucks and buses have passed?",
@@ -1148,33 +1430,62 @@ with tab_chat:
         "How many vehicles are currently inside?",
         "What is the difference between entries and exits?",
     ]
-    chosen_sample = st.selectbox("Quick Sample Questions", ["(custom)"] + sample_qs)
-    user_q = st.text_input(
+    if "chat_preset_q" not in st.session_state:
+        st.session_state["chat_preset_q"] = ""
+
+    c_hdr, c_prompts, c_opts = st.columns([3.8, 1.1, 1.1], gap="small")
+    c_hdr.markdown("#### 💬 Traffic Analytics Assistant")
+    with c_prompts.popover("Prompts", icon=":material/lightbulb:", width="stretch"):
+        chosen_sample = st.selectbox(
+            "Sample Questions",
+            ["(custom)"] + sample_qs,
+            label_visibility="collapsed",
+        )
+        if chosen_sample != "(custom)":
+            st.session_state["chat_preset_q"] = chosen_sample
+    with c_opts.popover("LLM", icon=":material/smart_toy:", width="stretch"):
+        use_llm = st.checkbox("Use Local Ollama LLM Synthesis", value=True)
+        st.caption("Deterministically grounded against SQLite telemetry.")
+
+    q_col, ask_col = st.columns([4.8, 1.1], gap="small")
+    user_q = q_col.text_input(
         "Your Question",
-        value="" if chosen_sample == "(custom)" else chosen_sample,
+        value=st.session_state.get("chat_preset_q", ""),
+        placeholder="Ask about counts, vehicles, entries, exits, or parking...",
+        label_visibility="collapsed",
+    )
+    ask_clicked = ask_col.button(
+        "Ask Chatbot",
+        icon=":material/send:",
+        type="primary",
+        width="stretch",
     )
 
-    if st.button("Ask Chatbot", type="primary"):
+    if ask_clicked:
         resp = chatbot.ask(user_q, session_id=active_sid, use_llm=use_llm)
-        st.markdown(f"**Answer:** {resp.answer}")
-        with st.expander("Grounding & Query Audit"):
-            st.write(
-                {
-                    "intent": resp.intent,
-                    "classifier_source": resp.classifier_source,
-                    "llm_provider_used": resp.llm_provider_used,
-                    "grounded": resp.grounded,
-                    "validation_note": resp.validation_note,
-                }
-            )
-            st.json(resp.query_results)
+        ans_col, aud_col = st.columns([5.0, 1.0], gap="small")
+        with ans_col:
+            with st.container(border=True):
+                st.markdown(f"**Answer:** {resp.answer}")
+        with aud_col:
+            with st.popover("Audit", icon=":material/fact_check:", width="stretch"):
+                st.write(
+                    {
+                        "intent": resp.intent,
+                        "classifier_source": resp.classifier_source,
+                        "llm_provider_used": resp.llm_provider_used,
+                        "grounded": resp.grounded,
+                        "validation_note": resp.validation_note,
+                    }
+                )
+                st.json(resp.query_results)
 
 # ---------------------------------------------------------------------------
 # Developer Credit Footer (rendered consistently across all tabs)
 # ---------------------------------------------------------------------------
 st.markdown(
     """
-<div style="margin-top: 28px; padding-top: 12px; border-top: 1px solid rgba(148, 163, 184, 0.16); text-align: center; font-family: Georgia, 'Times New Roman', serif; font-size: 0.80rem; line-height: 1.55; color: #94a3b8; letter-spacing: 0.02em;">
+<div class="cmd-footer">
   Developed by Sameer Adnan<br/>
   Contact: +91 8197359747
 </div>

@@ -188,11 +188,8 @@ def _draw_counting_line_with_arrows(
 
     mid_x = int(round((p1[0] + p2[0]) / 2.0))
     mid_y = int(round((p1[1] + p2[1]) / 2.0))
-    if selected_direction == "a_to_b":
-        badge = "COUNT: A -> B (ACTIVE)"
-        badge_color = (80, 255, 120)
-    elif selected_direction == "b_to_a":
-        badge = "COUNT: B -> A (ACTIVE)"
+    if selected_direction in ("a_to_b", "b_to_a"):
+        badge = "COUNT CROSSING"
         badge_color = (80, 255, 120)
     else:
         badge = "COUNTING LINE (BOTH)"
