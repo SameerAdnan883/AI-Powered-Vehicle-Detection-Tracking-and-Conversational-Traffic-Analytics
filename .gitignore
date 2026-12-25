@@ -1,0 +1,62 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# IDE & OS temporary files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Environment variables & secrets
+.env
+*.key
+*.pem
+kaggle.json
+
+# Large datasets & downloaded media (DO NOT upload full UA-DETRAC to GitHub)
+data/raw/
+data/processed/
+data/ua_detrac/
+data/DETRAC*/
+data/sample_ua_detrac/
+data/uploads/
+*.zip
+*.tar
+*.tar.gz
+*.mp4
+*.avi
+*.mov
+*.mkv
+
+# Model weights
+models/*.pt
+models/*.onnx
+models/*.engine
+yolo*.pt
+
+# Local databases
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Generated heavy video outputs and large snapshot images (keep small sample output/report)
+outputs/*.mp4
+outputs/*.avi
+outputs/*.db
+outputs/session_*.jpg
+!outputs/session_15_frame_0075.jpg

@@ -1,0 +1,793 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      background: #090d16;
+      overflow: hidden;
+      width: 100%;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    .canvas-shell {
+      position: relative;
+      width: 100%;
+      border: 1px solid #1e3a5f;
+      border-radius: 6px;
+      overflow: hidden;
+      background: #0b1220;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: auto;
+      padding: 0;
+      border: none;
+      touch-action: none;
+      user-select: none;
+    }
+    .hud-hint {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 6px 10px;
+      background: #0f172a;
+      border-top: 1px solid #1e293b;
+      color: #94a3b8;
+      font-size: 11px;
+    }
+    .hud-hint strong { color: #22d3ee; }
+  </style>
+</head>
+<body>
+  <div class="canvas-shell" id="shell">
+    <canvas id="sceneCanvas"></canvas>
+    <div class="hud-hint">
+      <span id="modeHint">Mode: Draw Line (drag anywhere to draw, or drag A/B/line)</span>
+      <span id="coordReadout">A(0.05, 0.58) → B(0.95, 0.58)</span>
+    </div>
+  </div>
+
+  <script>
+    const Streamlit = {
+      setComponentReady() {
+        window.parent.postMessage({ isStreamlitMessage: true, type: "streamlit:componentReady", apiVersion: 1 }, "*");
+      },
+      setFrameHeight(height) {
+        window.parent.postMessage({ isStreamlitMessage: true, type: "streamlit:setFrameHeight", height: height }, "*");
+      },
+      setComponentValue(value) {
+        window.parent.postMessage({ isStreamlitMessage: true, type: "streamlit:setComponentValue", value: value }, "*");
+      }
+    };
+
+    const canvas = document.getElementById("sceneCanvas");
+    const ctx = canvas.getContext("2d");
+    const modeHintEl = document.getElementById("modeHint");
+    const coordReadoutEl = document.getElementById("coordReadout");
+
+    const bgImg = new Image();
+    let imgLoaded = false;
+    let lastImageB64 = null;
+
+    // Synchronization state preventing stale streamlit:render props from overwriting user drags
+    let hasInitialized = false;
+    let currentEpoch = 0;
+    let pendingEventId = null;
+    let localEventCounter = 0;
+
+    const ZONE_PALETTE = [
+      "#f59e0b", "#ec4899", "#a855f7", "#f97316",
+      "#38bdf8", "#eab308", "#fb7185", "#2dd4bf"
+    ];
+
+    let state = {
+      ax: 0.05,
+      ay: 0.58,
+      bx: 0.95,
+      by: 0.58,
+      direction: "a_to_b",
+      toolMode: "draw",
+      imageWidth: 960,
+      imageHeight: 540,
+      parkingZones: [],
+      selectedZoneId: null,
+      zoneNextNum: 1
+    };
+
+    let dragState = {
+      active: false,
+      action: null, // "endpoint_a" | "endpoint_b" | "move_line" | "draw_new" | "create_zone" | "move_zone" | "resize_zone"
+      startNormX: 0,
+      startNormY: 0,
+      origAx: 0,
+      origAy: 0,
+      origBx: 0,
+      origBy: 0,
+      zoneId: null,
+      resizeHandle: null,
+      origZone: null,
+      movedDuringDrag: false
+    };
+
+    function hexToRgba(hex, alpha) {
+      const clean = (hex || "#f59e0b").replace("#", "");
+      if (clean.length !== 6) return `rgba(245, 158, 11, ${alpha})`;
+      const r = parseInt(clean.slice(0, 2), 16);
+      const g = parseInt(clean.slice(2, 4), 16);
+      const b = parseInt(clean.slice(4, 6), 16);
+      return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+    }
+
+    function getZoneHandlesPx(z) {
+      const x1 = z.x1 * canvas.width;
+      const y1 = z.y1 * canvas.height;
+      const x2 = z.x2 * canvas.width;
+      const y2 = z.y2 * canvas.height;
+      const mx = (x1 + x2) / 2;
+      const my = (y1 + y2) / 2;
+      return [
+        { name: "nw", x: x1, y: y1, cursor: "nwse-resize" },
+        { name: "n",  x: mx, y: y1, cursor: "ns-resize" },
+        { name: "ne", x: x2, y: y1, cursor: "nesw-resize" },
+        { name: "w",  x: x1, y: my, cursor: "ew-resize" },
+        { name: "e",  x: x2, y: my, cursor: "ew-resize" },
+        { name: "sw", x: x1, y: y2, cursor: "nesw-resize" },
+        { name: "s",  x: mx, y: y2, cursor: "ns-resize" },
+        { name: "se", x: x2, y: y2, cursor: "nwse-resize" }
+      ];
+    }
+
+    function getDeleteBtnPx(z, s) {
+      const x2 = z.x2 * canvas.width;
+      const y1 = z.y1 * canvas.height;
+      const r = 10 * s;
+      return { cx: Math.max(r + 2, x2 - r - 3 * s), cy: Math.max(r + 2, y1 + r + 3 * s), r: r };
+    }
+
+    function findZoneIndexById(zid) {
+      return state.parkingZones.findIndex((z) => z.id === zid);
+    }
+
+    function findTopZoneAt(xNorm, yNorm) {
+      for (let i = state.parkingZones.length - 1; i >= 0; i--) {
+        const z = state.parkingZones[i];
+        if (xNorm >= z.x1 && xNorm <= z.x2 && yNorm >= z.y1 && yNorm <= z.y2) {
+          return z;
+        }
+      }
+      return null;
+    }
+
+    function clamp01(v) {
+      return Math.max(0, Math.min(1, v));
+    }
+
+    function dist(x1, y1, x2, y2) {
+      return Math.hypot(x2 - x1, y2 - y1);
+    }
+
+    function pointToSegmentDist(px, py, x1, y1, x2, y2) {
+      const l2 = (x2 - x1) ** 2 + (y2 - y1) ** 2;
+      if (l2 === 0) return dist(px, py, x1, y1);
+      let t = ((px - x1) * (x2 - x1) + (py - y1) * (y2 - y1)) / l2;
+      t = Math.max(0, Math.min(1, t));
+      return dist(px, py, x1 + t * (x2 - x1), y1 + t * (y2 - y1));
+    }
+
+    function getPointerCanvasAndNorm(evt) {
+      const rect = canvas.getBoundingClientRect();
+      const xCss = evt.clientX - rect.left;
+      const yCss = evt.clientY - rect.top;
+      const xNorm = clamp01(xCss / rect.width);
+      const yNorm = clamp01(yCss / rect.height);
+      const xCanvas = xNorm * canvas.width;
+      const yCanvas = yNorm * canvas.height;
+      return { xNorm, yNorm, xCanvas, yCanvas, scaleX: canvas.width / rect.width };
+    }
+
+    function drawArrow(x1, y1, x2, y2, color, width, headLen, outlineColor) {
+      const angle = Math.atan2(y2 - y1, x2 - x1);
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+
+      const drawPass = (strokeColor, lw, hl) => {
+        ctx.strokeStyle = strokeColor;
+        ctx.fillStyle = strokeColor;
+        ctx.lineWidth = lw;
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(x2, y2);
+        ctx.lineTo(x2 - hl * Math.cos(angle - Math.PI / 6), y2 - hl * Math.sin(angle - Math.PI / 6));
+        ctx.lineTo(x2 - hl * Math.cos(angle + Math.PI / 6), y2 - hl * Math.sin(angle + Math.PI / 6));
+        ctx.closePath();
+        ctx.fill();
+      };
+
+      if (outlineColor) {
+        drawPass(outlineColor, width * 1.75, headLen * 1.24);
+      }
+      drawPass(color, width, headLen);
+      ctx.restore();
+    }
+
+    function drawHandle(x, y, label, active, scaleFactor) {
+      const s = scaleFactor || 1;
+      const radius = (active ? 15 : 13) * s;
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
+      ctx.fillStyle = active ? "#4ade80" : "#00e5ff";
+      ctx.fill();
+      ctx.lineWidth = 3 * s;
+      ctx.strokeStyle = "#090d16";
+      ctx.stroke();
+
+      ctx.fillStyle = "#090d16";
+      ctx.font = `bold ${Math.round(15 * s)}px ui-monospace, monospace`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, x, y + 0.5 * s);
+      ctx.restore();
+    }
+
+    function renderParkingZones(scaleFactor) {
+      const s = scaleFactor || 1;
+      for (const z of state.parkingZones) {
+        const x1 = z.x1 * canvas.width;
+        const y1 = z.y1 * canvas.height;
+        const x2 = z.x2 * canvas.width;
+        const y2 = z.y2 * canvas.height;
+        const w = Math.max(1, x2 - x1);
+        const h = Math.max(1, y2 - y1);
+        const isSel = z.id === state.selectedZoneId;
+        const color = z.color || "#f59e0b";
+
+        ctx.save();
+        ctx.fillStyle = hexToRgba(color, isSel ? 0.24 : 0.15);
+        ctx.fillRect(x1, y1, w, h);
+
+        ctx.lineWidth = (isSel ? 3.2 : 2.2) * s;
+        ctx.strokeStyle = color;
+        ctx.strokeRect(x1, y1, w, h);
+
+        const tag = z.name || "Zone";
+        ctx.font = `bold ${Math.round(12 * s)}px ui-monospace, monospace`;
+        const tw = ctx.measureText(tag).width + 12 * s;
+        const bh = 20 * s;
+        const ly = y1 >= bh + 2 ? y1 - bh : y1;
+        ctx.fillStyle = color;
+        ctx.fillRect(x1, ly, tw, bh);
+        ctx.fillStyle = "#090d16";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(tag, x1 + 6 * s, ly + bh / 2);
+
+        if (isSel && state.toolMode === "parking_zone") {
+          const hs = 9 * s;
+          for (const hnd of getZoneHandlesPx(z)) {
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(hnd.x - hs / 2, hnd.y - hs / 2, hs, hs);
+            ctx.lineWidth = 2 * s;
+            ctx.strokeStyle = "#090d16";
+            ctx.strokeRect(hnd.x - hs / 2, hnd.y - hs / 2, hs, hs);
+          }
+
+          const delBtn = getDeleteBtnPx(z, s);
+          ctx.beginPath();
+          ctx.arc(delBtn.cx, delBtn.cy, delBtn.r, 0, Math.PI * 2);
+          ctx.fillStyle = "#ef4444";
+          ctx.fill();
+          ctx.lineWidth = 2 * s;
+          ctx.strokeStyle = "#090d16";
+          ctx.stroke();
+          ctx.fillStyle = "#ffffff";
+          ctx.font = `bold ${Math.round(13 * s)}px ui-monospace, monospace`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText("×", delBtn.cx, delBtn.cy + 0.5 * s);
+        }
+        ctx.restore();
+      }
+    }
+
+    function renderScene() {
+      if (!canvas.width || !canvas.height) return;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      if (imgLoaded) {
+        ctx.drawImage(bgImg, 0, 0, canvas.width, canvas.height);
+      } else {
+        ctx.fillStyle = "#0f172a";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+      }
+
+      const scaleFactor = Math.max(1.0, Math.min(3.5, Math.min(canvas.width, canvas.height) / 540));
+
+      renderParkingZones(scaleFactor);
+
+      const x1 = state.ax * canvas.width;
+      const y1 = state.ay * canvas.height;
+      const x2 = state.bx * canvas.width;
+      const y2 = state.by * canvas.height;
+
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.strokeStyle = "rgba(9, 13, 22, 0.65)";
+      ctx.lineWidth = 6 * scaleFactor;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      ctx.strokeStyle = "#00e5ff";
+      ctx.lineWidth = 3.8 * scaleFactor;
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      ctx.restore();
+
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+      const len = Math.hypot(dx, dy);
+      if (len > 4) {
+        const ux = dx / len;
+        const uy = dy / len;
+        const nx = -uy;
+        const ny = ux;
+        const arrowLen = Math.max(46 * scaleFactor, Math.min(92 * scaleFactor, Math.min(canvas.width, canvas.height) * 0.14));
+
+        for (const frac of [0.35, 0.65]) {
+          const mx = x1 + dx * frac;
+          const my = y1 + dy * frac;
+
+          const a2bTailX = mx - nx * arrowLen * 0.60;
+          const a2bTailY = my - ny * arrowLen * 0.60;
+          const a2bTipX = mx + nx * arrowLen * 0.85;
+          const a2bTipY = my + ny * arrowLen * 0.85;
+
+          const b2aTailX = mx + nx * arrowLen * 0.60;
+          const b2aTailY = my + ny * arrowLen * 0.60;
+          const b2aTipX = mx - nx * arrowLen * 0.85;
+          const b2aTipY = my - ny * arrowLen * 0.85;
+
+          if (state.direction === "a_to_b") {
+            drawArrow(b2aTailX, b2aTailY, b2aTipX, b2aTipY, "rgba(148,163,184,0.65)", 2.2 * scaleFactor, 10 * scaleFactor, null);
+            drawArrow(a2bTailX, a2bTailY, a2bTipX, a2bTipY, "#4ade80", 4.6 * scaleFactor, 17 * scaleFactor, "rgba(9,13,22,0.82)");
+          } else {
+            drawArrow(a2bTailX, a2bTailY, a2bTipX, a2bTipY, "rgba(148,163,184,0.65)", 2.2 * scaleFactor, 10 * scaleFactor, null);
+            drawArrow(b2aTailX, b2aTailY, b2aTipX, b2aTipY, "#4ade80", 4.6 * scaleFactor, 17 * scaleFactor, "rgba(9,13,22,0.82)");
+          }
+        }
+
+        const midX = (x1 + x2) / 2;
+        const midY = Math.max(24 * scaleFactor, (y1 + y2) / 2 - 18 * scaleFactor);
+        const badge = state.direction === "b_to_a" ? "COUNT: B -> A (ACTIVE)" : "COUNT: A -> B (ACTIVE)";
+        ctx.save();
+        ctx.font = `bold ${Math.round(13 * scaleFactor)}px ui-monospace, monospace`;
+        const tw = ctx.measureText(badge).width + 16 * scaleFactor;
+        const bh = 22 * scaleFactor;
+        ctx.fillStyle = "#4ade80";
+        ctx.fillRect(midX - tw / 2, midY - bh / 2, tw, bh);
+        ctx.lineWidth = 1.5 * scaleFactor;
+        ctx.strokeStyle = "#090d16";
+        ctx.strokeRect(midX - tw / 2, midY - bh / 2, tw, bh);
+        ctx.fillStyle = "#090d16";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(badge, midX, midY);
+        ctx.restore();
+      }
+
+      drawHandle(x1, y1, "A", dragState.action === "endpoint_a", scaleFactor);
+      drawHandle(x2, y2, "B", dragState.action === "endpoint_b", scaleFactor);
+
+      if (state.toolMode === "parking_zone") {
+        coordReadoutEl.textContent = `Parking Zones: ${state.parkingZones.length} configured`;
+        modeHintEl.textContent = "Mode: Parking Zones (drag to create, drag corners/edges to resize, drag interior to move)";
+      } else {
+        coordReadoutEl.textContent =
+          `A(${state.ax.toFixed(2)}, ${state.ay.toFixed(2)}) → B(${state.bx.toFixed(2)}, ${state.by.toFixed(2)})`;
+        modeHintEl.textContent =
+          state.toolMode === "move"
+            ? "Mode: Move Line (drag line to reposition, or drag A/B handles)"
+            : "Mode: Draw Line (drag anywhere to draw new line, or drag A/B/line)";
+      }
+    }
+
+    function updateCursor(evt) {
+      const p = getPointerCanvasAndNorm(evt);
+      if (state.toolMode === "parking_zone") {
+        const s = Math.max(1.0, Math.min(3.5, Math.min(canvas.width, canvas.height) / 540));
+        const hTol = Math.max(12 * p.scaleX, 11 * s);
+        if (state.selectedZoneId) {
+          const idx = findZoneIndexById(state.selectedZoneId);
+          if (idx >= 0) {
+            const sz = state.parkingZones[idx];
+            const delBtn = getDeleteBtnPx(sz, s);
+            if (dist(p.xCanvas, p.yCanvas, delBtn.cx, delBtn.cy) <= delBtn.r * 1.2) {
+              canvas.style.cursor = "pointer";
+              return;
+            }
+            for (const hnd of getZoneHandlesPx(sz)) {
+              if (Math.abs(p.xCanvas - hnd.x) <= hTol && Math.abs(p.yCanvas - hnd.y) <= hTol) {
+                canvas.style.cursor = hnd.cursor;
+                return;
+              }
+            }
+          }
+        }
+        const hovered = findTopZoneAt(p.xNorm, p.yNorm);
+        canvas.style.cursor = hovered ? "move" : "crosshair";
+        return;
+      }
+
+      const hitR = 16 * p.scaleX;
+      const axPx = state.ax * canvas.width;
+      const ayPx = state.ay * canvas.height;
+      const bxPx = state.bx * canvas.width;
+      const byPx = state.by * canvas.height;
+
+      if (dist(p.xCanvas, p.yCanvas, axPx, ayPx) <= hitR || dist(p.xCanvas, p.yCanvas, bxPx, byPx) <= hitR) {
+        canvas.style.cursor = "grab";
+      } else if (state.toolMode === "move" || pointToSegmentDist(p.xCanvas, p.yCanvas, axPx, ayPx, bxPx, byPx) <= 12 * p.scaleX) {
+        canvas.style.cursor = "move";
+      } else {
+        canvas.style.cursor = "crosshair";
+      }
+    }
+
+    function emitStateToStreamlit(interactionName, interactionTarget) {
+      localEventCounter += 1;
+      const eventId = `${Date.now()}:${localEventCounter}`;
+      pendingEventId = eventId;
+      const rect = canvas.getBoundingClientRect();
+      const payload = {
+        ax: Number(state.ax.toFixed(4)),
+        ay: Number(state.ay.toFixed(4)),
+        bx: Number(state.bx.toFixed(4)),
+        by: Number(state.by.toFixed(4)),
+        parking_zones: state.parkingZones.map((z) => ({
+          id: z.id,
+          name: z.name,
+          x1: Number(clamp01(Math.min(z.x1, z.x2)).toFixed(4)),
+          y1: Number(clamp01(Math.min(z.y1, z.y2)).toFixed(4)),
+          x2: Number(clamp01(Math.max(z.x1, z.x2)).toFixed(4)),
+          y2: Number(clamp01(Math.max(z.y1, z.y2)).toFixed(4)),
+          color: z.color
+        })),
+        selected_zone_id: state.selectedZoneId,
+        interaction_target: interactionTarget,
+        canvas_width: Math.round(rect.width),
+        canvas_height: Math.round(rect.height),
+        interaction: interactionName,
+        epoch: currentEpoch,
+        event_id: eventId
+      };
+      Streamlit.setComponentValue(payload);
+    }
+
+    canvas.addEventListener("pointerdown", (evt) => {
+      const p = getPointerCanvasAndNorm(evt);
+      dragState.startNormX = p.xNorm;
+      dragState.startNormY = p.yNorm;
+      dragState.movedDuringDrag = false;
+
+      if (state.toolMode === "parking_zone") {
+        const s = Math.max(1.0, Math.min(3.5, Math.min(canvas.width, canvas.height) / 540));
+        const hTol = Math.max(12 * p.scaleX, 11 * s);
+
+        if (state.selectedZoneId) {
+          const selIdx = findZoneIndexById(state.selectedZoneId);
+          if (selIdx >= 0) {
+            const sz = state.parkingZones[selIdx];
+            const delBtn = getDeleteBtnPx(sz, s);
+            if (dist(p.xCanvas, p.yCanvas, delBtn.cx, delBtn.cy) <= delBtn.r * 1.2) {
+              state.parkingZones.splice(selIdx, 1);
+              state.selectedZoneId = state.parkingZones.length ? state.parkingZones[state.parkingZones.length - 1].id : null;
+              renderScene();
+              emitStateToStreamlit("delete_zone", "zone");
+              return;
+            }
+            for (const hnd of getZoneHandlesPx(sz)) {
+              if (Math.abs(p.xCanvas - hnd.x) <= hTol && Math.abs(p.yCanvas - hnd.y) <= hTol) {
+                dragState.active = true;
+                dragState.action = "resize_zone";
+                dragState.zoneId = sz.id;
+                dragState.resizeHandle = hnd.name;
+                dragState.origZone = { ...sz };
+                canvas.setPointerCapture(evt.pointerId);
+                renderScene();
+                return;
+              }
+            }
+          }
+        }
+
+        const hitZone = findTopZoneAt(p.xNorm, p.yNorm);
+        if (hitZone) {
+          state.selectedZoneId = hitZone.id;
+          dragState.active = true;
+          dragState.action = "move_zone";
+          dragState.zoneId = hitZone.id;
+          dragState.origZone = { ...hitZone };
+          canvas.setPointerCapture(evt.pointerId);
+          renderScene();
+          return;
+        }
+
+        let n = Math.max(1, Number(state.zoneNextNum || 1));
+        const usedIds = new Set(state.parkingZones.map((z) => z.id));
+        const usedNames = new Set(state.parkingZones.map((z) => z.name));
+        while (usedIds.has(`zone_${n}`) || usedNames.has(`Zone ${n}`)) {
+          n += 1;
+        }
+        const newId = `zone_${n}`;
+        const newZone = {
+          id: newId,
+          name: `Zone ${n}`,
+          x1: p.xNorm,
+          y1: p.yNorm,
+          x2: p.xNorm,
+          y2: p.yNorm,
+          color: ZONE_PALETTE[(n - 1) % ZONE_PALETTE.length]
+        };
+        state.parkingZones.push(newZone);
+        state.selectedZoneId = newId;
+        state.zoneNextNum = n + 1;
+        dragState.active = true;
+        dragState.action = "create_zone";
+        dragState.zoneId = newId;
+        dragState.origZone = { ...newZone };
+        canvas.setPointerCapture(evt.pointerId);
+        renderScene();
+        return;
+      }
+
+      const hitR = 16 * p.scaleX;
+      const axPx = state.ax * canvas.width;
+      const ayPx = state.ay * canvas.height;
+      const bxPx = state.bx * canvas.width;
+      const byPx = state.by * canvas.height;
+
+      dragState.active = true;
+      dragState.origAx = state.ax;
+      dragState.origAy = state.ay;
+      dragState.origBx = state.bx;
+      dragState.origBy = state.by;
+
+      if (dist(p.xCanvas, p.yCanvas, axPx, ayPx) <= hitR) {
+        dragState.action = "endpoint_a";
+      } else if (dist(p.xCanvas, p.yCanvas, bxPx, byPx) <= hitR) {
+        dragState.action = "endpoint_b";
+      } else if (
+        state.toolMode === "move" ||
+        pointToSegmentDist(p.xCanvas, p.yCanvas, axPx, ayPx, bxPx, byPx) <= 12 * p.scaleX
+      ) {
+        dragState.action = "move_line";
+      } else {
+        dragState.action = "draw_new";
+        state.ax = p.xNorm;
+        state.ay = p.yNorm;
+        state.bx = p.xNorm;
+        state.by = p.yNorm;
+      }
+
+      canvas.setPointerCapture(evt.pointerId);
+      renderScene();
+    });
+
+    canvas.addEventListener("pointermove", (evt) => {
+      if (!dragState.active) {
+        updateCursor(evt);
+        return;
+      }
+      const p = getPointerCanvasAndNorm(evt);
+      if (Math.hypot(p.xNorm - dragState.startNormX, p.yNorm - dragState.startNormY) > 0.004) {
+        dragState.movedDuringDrag = true;
+      }
+
+      if (dragState.action === "create_zone") {
+        const idx = findZoneIndexById(dragState.zoneId);
+        if (idx >= 0) {
+          const z = state.parkingZones[idx];
+          z.x1 = Math.min(dragState.startNormX, p.xNorm);
+          z.y1 = Math.min(dragState.startNormY, p.yNorm);
+          z.x2 = Math.max(dragState.startNormX, p.xNorm);
+          z.y2 = Math.max(dragState.startNormY, p.yNorm);
+        }
+      } else if (dragState.action === "move_zone" && dragState.origZone) {
+        const idx = findZoneIndexById(dragState.zoneId);
+        if (idx >= 0) {
+          const oz = dragState.origZone;
+          const zw = oz.x2 - oz.x1;
+          const zh = oz.y2 - oz.y1;
+          const dx = Math.max(-oz.x1, Math.min(1 - oz.x2, p.xNorm - dragState.startNormX));
+          const dy = Math.max(-oz.y1, Math.min(1 - oz.y2, p.yNorm - dragState.startNormY));
+          state.parkingZones[idx].x1 = clamp01(oz.x1 + dx);
+          state.parkingZones[idx].y1 = clamp01(oz.y1 + dy);
+          state.parkingZones[idx].x2 = clamp01(oz.x1 + dx + zw);
+          state.parkingZones[idx].y2 = clamp01(oz.y1 + dy + zh);
+        }
+      } else if (dragState.action === "resize_zone" && dragState.origZone) {
+        const idx = findZoneIndexById(dragState.zoneId);
+        if (idx >= 0) {
+          const oz = dragState.origZone;
+          const z = state.parkingZones[idx];
+          const minSpan = 0.02;
+          const h = dragState.resizeHandle;
+          let x1 = oz.x1, y1 = oz.y1, x2 = oz.x2, y2 = oz.y2;
+          if (h.includes("w")) x1 = Math.min(p.xNorm, x2 - minSpan);
+          if (h.includes("e")) x2 = Math.max(p.xNorm, x1 + minSpan);
+          if (h.includes("n")) y1 = Math.min(p.yNorm, y2 - minSpan);
+          if (h.includes("s")) y2 = Math.max(p.yNorm, y1 + minSpan);
+          z.x1 = clamp01(x1);
+          z.y1 = clamp01(y1);
+          z.x2 = clamp01(x2);
+          z.y2 = clamp01(y2);
+        }
+      } else if (dragState.action === "endpoint_a") {
+        state.ax = p.xNorm;
+        state.ay = p.yNorm;
+      } else if (dragState.action === "endpoint_b") {
+        state.bx = p.xNorm;
+        state.by = p.yNorm;
+      } else if (dragState.action === "move_line") {
+        const rawDx = p.xNorm - dragState.startNormX;
+        const rawDy = p.yNorm - dragState.startNormY;
+        const minX = Math.min(dragState.origAx, dragState.origBx);
+        const maxX = Math.max(dragState.origAx, dragState.origBx);
+        const minY = Math.min(dragState.origAy, dragState.origBy);
+        const maxY = Math.max(dragState.origAy, dragState.origBy);
+        const dx = Math.max(-minX, Math.min(1 - maxX, rawDx));
+        const dy = Math.max(-minY, Math.min(1 - maxY, rawDy));
+        state.ax = clamp01(dragState.origAx + dx);
+        state.ay = clamp01(dragState.origAy + dy);
+        state.bx = clamp01(dragState.origBx + dx);
+        state.by = clamp01(dragState.origBy + dy);
+      } else if (dragState.action === "draw_new") {
+        state.bx = p.xNorm;
+        state.by = p.yNorm;
+      }
+      renderScene();
+    });
+
+    function commitInteraction(evt) {
+      if (!dragState.active) return;
+      const actionUsed = dragState.action;
+      const targetZoneId = dragState.zoneId;
+      const moved = dragState.movedDuringDrag;
+      dragState.active = false;
+      dragState.action = null;
+      dragState.zoneId = null;
+      dragState.origZone = null;
+
+      if (actionUsed === "create_zone") {
+        const idx = findZoneIndexById(targetZoneId);
+        if (idx >= 0) {
+          const z = state.parkingZones[idx];
+          if ((z.x2 - z.x1) < 0.015 || (z.y2 - z.y1) < 0.015) {
+            state.parkingZones.splice(idx, 1);
+            state.selectedZoneId = null;
+            state.zoneNextNum = Math.max(1, Number(state.zoneNextNum) - 1);
+            renderScene();
+            emitStateToStreamlit("select_zone", "zone");
+            return;
+          }
+        }
+        renderScene();
+        emitStateToStreamlit("create_zone", "zone");
+        return;
+      }
+
+      if (actionUsed === "move_zone" || actionUsed === "resize_zone") {
+        renderScene();
+        emitStateToStreamlit(moved ? actionUsed : "select_zone", "zone");
+        return;
+      }
+
+      if (actionUsed === "draw_new" && Math.hypot(state.bx - state.ax, state.by - state.ay) < 0.015) {
+        state.ax = dragState.origAx;
+        state.ay = dragState.origAy;
+        state.bx = dragState.origBx;
+        state.by = dragState.origBy;
+        renderScene();
+        return;
+      }
+
+      renderScene();
+      emitStateToStreamlit(actionUsed, "line");
+    }
+
+    canvas.addEventListener("pointerup", commitInteraction);
+    canvas.addEventListener("pointercancel", commitInteraction);
+
+    function syncHeight() {
+      const shell = document.getElementById("shell");
+      if (shell) {
+        Streamlit.setFrameHeight(Math.ceil(shell.getBoundingClientRect().height) + 4);
+      }
+    }
+
+    new ResizeObserver(syncHeight).observe(document.getElementById("shell"));
+
+    window.addEventListener("message", (event) => {
+      if (!event.data || event.data.type !== "streamlit:render") return;
+      const args = event.data.args || {};
+
+      state.imageWidth = args.image_width || 960;
+      state.imageHeight = args.image_height || 540;
+      if (canvas.width !== state.imageWidth || canvas.height !== state.imageHeight) {
+        canvas.width = state.imageWidth;
+        canvas.height = state.imageHeight;
+      }
+
+      state.direction = args.direction || "a_to_b";
+      state.toolMode = args.tool_mode || "draw";
+
+      const incomingEpoch = Number(args.epoch ?? 0);
+      const ackEventId = args.ack_event_id ?? null;
+
+      const syncFromArgs = () => {
+        state.ax = clamp01(args.ax ?? state.ax);
+        state.ay = clamp01(args.ay ?? state.ay);
+        state.bx = clamp01(args.bx ?? state.bx);
+        state.by = clamp01(args.by ?? state.by);
+        if (Array.isArray(args.parking_zones)) {
+          state.parkingZones = args.parking_zones.map((z) => ({ ...z }));
+        }
+        state.selectedZoneId = args.selected_zone_id ?? null;
+        if (args.zone_next_num !== undefined) {
+          state.zoneNextNum = Number(args.zone_next_num) || 1;
+        }
+      };
+
+      if (!hasInitialized) {
+        hasInitialized = true;
+        currentEpoch = incomingEpoch;
+        syncFromArgs();
+      } else if (incomingEpoch !== currentEpoch) {
+        // Explicit reset, zone list mutation, or video source switch from Python
+        currentEpoch = incomingEpoch;
+        pendingEventId = null;
+        if (!dragState.active) {
+          syncFromArgs();
+        }
+      } else if (pendingEventId !== null) {
+        // Lock locally edited coordinates until Python explicitly acknowledges this event_id
+        if (ackEventId === pendingEventId) {
+          pendingEventId = null;
+          if (!dragState.active) {
+            syncFromArgs();
+          }
+        }
+      } else if (!dragState.active) {
+        syncFromArgs();
+      }
+
+      if (args.image_b64 && args.image_b64 !== lastImageB64) {
+        lastImageB64 = args.image_b64;
+        imgLoaded = false;
+        bgImg.onload = () => {
+          imgLoaded = true;
+          renderScene();
+          syncHeight();
+        };
+        bgImg.src = "data:image/jpeg;base64," + args.image_b64;
+      } else {
+        renderScene();
+        syncHeight();
+      }
+    });
+
+    Streamlit.setComponentReady();
+    syncHeight();
+  </script>
+</body>
+</html>

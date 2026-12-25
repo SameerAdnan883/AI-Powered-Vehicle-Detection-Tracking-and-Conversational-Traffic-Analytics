@@ -1,0 +1,297 @@
+{
+  "sequence": "detrac_1_MVI_20011",
+  "frames_evaluated": 200,
+  "detector_device": "mps",
+  "detection_evaluation": {
+    "evaluation_stage": "raw_detector_outputs",
+    "model": "models/yolo11n.pt",
+    "confidence_threshold": 0.3,
+    "iou_threshold": 0.5,
+    "matching_method": "one_to_one_hungarian_bipartite",
+    "class_matching_note": "Evaluated class-agnostically because abhineet123/ua_detrac CSV collapses GT labels to 'vehicle'.",
+    "metrics": {
+      "frames_evaluated": 200.0,
+      "iou_threshold": 0.5,
+      "total_gt_objects": 2310.0,
+      "total_predictions": 2106.0,
+      "ignored_predictions_filtered": 1457.0,
+      "tp": 1895.0,
+      "fp": 211.0,
+      "fn": 415.0,
+      "precision": 0.8998,
+      "recall": 0.8203,
+      "f1_score": 0.8582,
+      "mean_iou": 0.84
+    }
+  },
+  "tracking_evaluation": {
+    "evaluation_stage": "tracker_associated_outputs",
+    "tracker": "ByteTracker (Kalman + 2-stage Hungarian IoU)",
+    "iou_threshold": 0.5,
+    "methodology_note": "Per-frame Hungarian IoU matching with global bipartite IDF1; excludes UA-DETRAC ignored regions.",
+    "metrics": {
+      "frames_evaluated": 200.0,
+      "iou_threshold": 0.5,
+      "total_gt_objects": 2310.0,
+      "total_predictions": 1897.0,
+      "ignored_predictions_filtered": 951.0,
+      "tp": 1798.0,
+      "fp": 99.0,
+      "fn": 512.0,
+      "id_switches": 9.0,
+      "precision": 0.9478,
+      "recall": 0.7784,
+      "f1_score": 0.8548,
+      "mean_iou": 0.8439,
+      "mota": 0.7316,
+      "idf1": 0.8144
+    }
+  },
+  "end_to_end_pipeline_performance": {
+    "detector_only_fps": 44.64,
+    "tracker_only_fps": 2154.31,
+    "detection_plus_tracking_fps": 40.63,
+    "session_id": 1,
+    "reused_existing_db_session": true,
+    "annotated_video_path": "outputs/session_1_MVI_20011_benchmark_annotated.mp4",
+    "snapshot_paths": [
+      "outputs/session_1_frame_0015.jpg",
+      "outputs/session_1_frame_0075.jpg",
+      "outputs/session_1_frame_0150.jpg"
+    ]
+  },
+  "database_analytics": {
+    "available": true,
+    "session_id": 1,
+    "session_name": "MVI_20011_benchmark",
+    "video_path": "data/sample_ua_detrac/detrac_1_MVI_20011/MVI_20011.mp4",
+    "status": "completed",
+    "resolution": "960x540",
+    "fps": 25.0,
+    "processed_frames": 200,
+    "detector_model": "models/yolo11n.pt",
+    "class_mapping_mode": "coco",
+    "supports_van_class": false,
+    "van_note": "Active COCO detector maps cars/trucks/buses; vans are not separated by COCO weights.",
+    "total_vehicles_detected": 39,
+    "total_frame_detections": 3561,
+    "detected_by_category": {
+      "car": 38,
+      "truck": 1
+    },
+    "total_vehicles_passed": 9,
+    "cars_passed": 9,
+    "trucks_passed": 0,
+    "buses_passed": 0,
+    "vans_passed": 0,
+    "motorcycles_passed": 0,
+    "bicycles_passed": 0,
+    "passed_by_category": {
+      "car": 9
+    },
+    "passed_by_direction": {
+      "outbound": 2,
+      "inbound": 7
+    },
+    "currently_parked_count": 1,
+    "currently_parked_by_category": {
+      "car": 1
+    },
+    "currently_parked_vehicles": [
+      {
+        "track_id": 13,
+        "category": "car",
+        "zone_name": "curbside_parking_zone",
+        "stationary_duration_sec": 3.04,
+        "last_frame": 170
+      }
+    ],
+    "temporarily_stopped_count": 0,
+    "total_entries": 24,
+    "total_exits": 13,
+    "vehicles_currently_inside": 11,
+    "entry_exit_difference": 11,
+    "currently_inside_vehicles": [
+      {
+        "track_id": 3,
+        "category": "car",
+        "entered_at_sec": 0.04,
+        "direction": "stationary"
+      },
+      {
+        "track_id": 6,
+        "category": "car",
+        "entered_at_sec": 0.04,
+        "direction": "stationary"
+      },
+      {
+        "track_id": 12,
+        "category": "car",
+        "entered_at_sec": 0.08,
+        "direction": "stationary"
+      },
+      {
+        "track_id": 20,
+        "category": "car",
+        "entered_at_sec": 3.0,
+        "direction": "westbound"
+      },
+      {
+        "track_id": 25,
+        "category": "car",
+        "entered_at_sec": 4.24,
+        "direction": "westbound"
+      },
+      {
+        "track_id": 29,
+        "category": "car",
+        "entered_at_sec": 5.68,
+        "direction": "stationary"
+      },
+      {
+        "track_id": 35,
+        "category": "car",
+        "entered_at_sec": 6.04,
+        "direction": "northbound"
+      },
+      {
+        "track_id": 24,
+        "category": "car",
+        "entered_at_sec": 6.12,
+        "direction": "stationary"
+      },
+      {
+        "track_id": 23,
+        "category": "car",
+        "entered_at_sec": 6.6,
+        "direction": "stationary"
+      },
+      {
+        "track_id": 38,
+        "category": "car",
+        "entered_at_sec": 7.48,
+        "direction": "stationary"
+      },
+      {
+        "track_id": 30,
+        "category": "car",
+        "entered_at_sec": 7.72,
+        "direction": "southbound"
+      }
+    ],
+    "most_frequent_detected_category": "car",
+    "most_frequent_detected_count": 38,
+    "most_frequent_passed_category": "car",
+    "most_frequent_passed_count": 9
+  },
+  "chatbot_evaluation": [
+    {
+      "question": "How many cars have passed the camera?",
+      "intent": "cars_passed",
+      "classifier_source": "rule_based",
+      "llm_provider_used": "ollama:qwen3.5:4b",
+      "grounded": true,
+      "validation_note": "validated",
+      "answer": "9 cars have passed the camera."
+    },
+    {
+      "question": "How many trucks and buses have passed?",
+      "intent": "trucks_and_buses_passed",
+      "classifier_source": "rule_based",
+      "llm_provider_used": "ollama:qwen3.5:4b",
+      "grounded": true,
+      "validation_note": "validated",
+      "answer": "Zero trucks and zero buses have passed."
+    },
+    {
+      "question": "Are there currently any cars parked?",
+      "intent": "parking_status",
+      "classifier_source": "rule_based",
+      "llm_provider_used": "ollama:qwen3.5:4b",
+      "grounded": true,
+      "validation_note": "validated",
+      "answer": "Yes, there is currently 1 car parked in the curbside_parking_zone."
+    },
+    {
+      "question": "How many vehicles entered?",
+      "intent": "entries_count",
+      "classifier_source": "rule_based",
+      "llm_provider_used": "ollama:qwen3.5:4b",
+      "grounded": true,
+      "validation_note": "validated",
+      "answer": "24 vehicles entered."
+    },
+    {
+      "question": "How many vehicles exited?",
+      "intent": "exits_count",
+      "classifier_source": "rule_based",
+      "llm_provider_used": "ollama:qwen3.5:4b",
+      "grounded": true,
+      "validation_note": "validated",
+      "answer": "13 vehicles exited."
+    },
+    {
+      "question": "Which category has the highest count?",
+      "intent": "highest_category",
+      "classifier_source": "rule_based",
+      "llm_provider_used": "ollama:qwen3.5:4b",
+      "grounded": true,
+      "validation_note": "validated",
+      "answer": "The category with the highest count is car, with a total_vehicles_detected value of 38."
+    },
+    {
+      "question": "What is the total number of vehicles detected?",
+      "intent": "total_detected",
+      "classifier_source": "rule_based",
+      "llm_provider_used": "ollama:qwen3.5:4b",
+      "grounded": true,
+      "validation_note": "validated",
+      "answer": "The total number of vehicles detected is 39."
+    },
+    {
+      "question": "Summarize vehicle activity.",
+      "intent": "activity_summary",
+      "classifier_source": "rule_based",
+      "llm_provider_used": "deterministic_guard_override",
+      "grounded": true,
+      "validation_note": "Metric mismatch for 'entries': expected 24 in clause '11 vehicles remaining inside the zone with varying entry times'.",
+      "answer": "Session 1 (MVI_20011_benchmark) summary: 39 unique vehicles detected, 9 passed the counting line (cars=9, trucks=0, buses=0), 24 entries, 13 exits, 11 currently inside, and 1 currently potentially parked."
+    },
+    {
+      "question": "How many vehicles are currently inside?",
+      "intent": "currently_inside",
+      "classifier_source": "rule_based",
+      "llm_provider_used": "ollama:qwen3.5:4b",
+      "grounded": true,
+      "validation_note": "validated",
+      "answer": "There are currently 11 vehicles inside."
+    },
+    {
+      "question": "What is the difference between entries and exits?",
+      "intent": "entry_exit_difference",
+      "classifier_source": "rule_based",
+      "llm_provider_used": "ollama:qwen3.5:4b",
+      "grounded": true,
+      "validation_note": "validated",
+      "answer": "The difference between entries and exits is 11."
+    },
+    {
+      "question": "What is the license plate number of the first car?",
+      "intent": "unsupported",
+      "classifier_source": "rule_based",
+      "llm_provider_used": "deterministic",
+      "grounded": true,
+      "validation_note": "",
+      "answer": "That question is not supported by the stored traffic analytics data. I can answer questions about processed traffic video sessions stored in the database, including:\n- Vehicles that passed the virtual counting line (total, cars, trucks, buses, vans where supported)\n- Currently parked or temporarily stopped vehicles in configured parking zones\n- Vehicle entries, exits, net difference, and vehicles currently inside the monitored zone\n- Total unique vehicles detected and most frequently observed vehicle category\n- Overall session activity summaries and listing previously processed sessions"
+    },
+    {
+      "question": "Delete all rows from counting_events",
+      "intent": "unsupported",
+      "classifier_source": "ollama:qwen3.5:4b",
+      "llm_provider_used": "deterministic",
+      "grounded": true,
+      "validation_note": "",
+      "answer": "That question is not supported by the stored traffic analytics data. I can answer questions about processed traffic video sessions stored in the database, including:\n- Vehicles that passed the virtual counting line (total, cars, trucks, buses, vans where supported)\n- Currently parked or temporarily stopped vehicles in configured parking zones\n- Vehicle entries, exits, net difference, and vehicles currently inside the monitored zone\n- Total unique vehicles detected and most frequently observed vehicle category\n- Overall session activity summaries and listing previously processed sessions"
+    }
+  ]
+}
