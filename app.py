@@ -30,21 +30,24 @@ from src.components.counting_line_canvas import (
     sync_video_source_line,
     zones_to_config_polygons,
 )
+from src.components.live_camera_stream import (
+    decode_base64_jpeg_bgr,
+    encode_bgr_jpeg_base64,
+    live_camera_stream,
+)
 from src.config import SceneAnalyticsConfig, Settings, get_settings
 from src.counting.line_counter import DIRECTION_DISPLAY_LABELS
 from src.database.connection import DatabaseManager
 from src.database.repository import TrafficRepository
 from src.detection.detector import VehicleDetector
-from src.detection.video_io import prepare_web_playable_mp4, publish_static_video
+from src.detection.video_io import VideoMetadata, prepare_web_playable_mp4, publish_static_video
 from src.detection.video_source import (
-    BufferFrameSource,
     IPCameraSource,
     LocalCameraSource,
     extract_first_valid_frame,
     probe_live_camera_connection,
     sanitize_stream_url,
 )
-from src.detection.video_io import VideoMetadata, prepare_web_playable_mp4, publish_static_video
 from src.detection.visualizer import draw_scene_preview
 from src.pipeline import TrafficPipeline
 
@@ -501,6 +504,7 @@ def _init_session_state(settings: Settings) -> None:
         "video_stop_requested": False,
         "completed_video_run": None,
         "live_cam_type": "Local Camera",
+        "live_use_host_opencv": False,
         "live_cam_index": 0,
         "live_ip_url": "",
         "live_max_frames": 300,
@@ -508,6 +512,12 @@ def _init_session_state(settings: Settings) -> None:
         "live_status_msg": "Not connected",
         "live_preview_frame": None,
         "live_preview_meta": None,
+        "live_capture_nonce": 0,
+        "live_ack_seq": 0,
+        "live_annotated_b64": "",
+        "live_last_stats": None,
+        "live_last_annotated_bgr": None,
+        "live_processor": None,
         "live_run_requested": False,
         "live_monitoring_active": False,
         "live_stop_requested": False,
@@ -516,6 +526,8 @@ def _init_session_state(settings: Settings) -> None:
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
+    if st.session_state.get("live_cam_type") not in ("Local Camera", "IP Webcam"):
+        st.session_state["live_cam_type"] = "Local Camera"
     if st.session_state.get("canvas_tool_mode") not in ("draw", "parking_zone"):
         st.session_state["canvas_tool_mode"] = "draw"
 
@@ -566,11 +578,15 @@ def _queue_live_run() -> None:
         st.session_state["live_monitoring_active"] = True
         st.session_state["live_stop_requested"] = False
         st.session_state["completed_live_run"] = None
+        st.session_state["live_annotated_b64"] = ""
+        st.session_state["live_last_stats"] = None
+        st.session_state["live_last_annotated_bgr"] = None
 
 
 def _request_live_stop() -> None:
     st.session_state["live_stop_requested"] = True
     st.session_state["live_monitoring_active"] = False
+    st.session_state["live_run_requested"] = False
 
 
 def _render_interactive_preview(
@@ -675,6 +691,15 @@ def _current_config_signature(video_path: Optional[str]) -> Tuple:
 
 settings, repo, analytics_svc, chatbot, pipeline = _get_services()
 _init_session_state(settings)
+if (
+    st.session_state.get("operating_mode") != "LIVE CAMERA MODE"
+    or st.session_state.get("live_cam_type") != "Local Camera"
+    or st.session_state.get("live_use_host_opencv")
+) and st.session_state.get("live_processor") is not None:
+    st.session_state["live_processor"].finish(status="stopped")
+    st.session_state["live_processor"] = None
+    st.session_state["live_monitoring_active"] = False
+    st.session_state["live_stop_requested"] = False
 ollama_ok, ollama_label = _check_ollama_status(settings.ollama_base_url, settings.ollama_model)
 
 # ---------------------------------------------------------------------------
@@ -748,47 +773,72 @@ else:
     st.sidebar.markdown('<div class="sb-section">📡 Camera Feed</div>', unsafe_allow_html=True)
     cam_type = st.sidebar.selectbox(
         "Camera Source Type",
-        options=["Local Camera", "IP Webcam", "Browser Camera"],
+        options=["Local Camera", "IP Webcam"],
         format_func=lambda c: (
-            "📷 Local Camera"
+            "📷 Local Camera (Phone / Tab / PC)"
             if c == "Local Camera"
-            else ("🌐 IP Webcam" if c == "IP Webcam" else "📸 Browser Camera")
+            else "📹 CCTV / IP Camera (RTSP / HTTP)"
         ),
         key="live_cam_type",
         label_visibility="collapsed",
     )
     if cam_type == "Local Camera":
-        st.sidebar.number_input(
-            "Camera Device Index",
-            min_value=0,
-            max_value=8,
-            step=1,
-            key="live_cam_index",
-            help="Host USB/FaceTime camera index (works locally; use Browser Camera or IP Webcam on Cloud).",
-        )
-    elif cam_type == "IP Webcam":
+        with st.sidebar.popover("Camera Options", icon=":material/tune:", width="stretch"):
+            use_host = st.checkbox(
+                "Use Host OpenCV Index (Local PC only)",
+                key="live_use_host_opencv",
+                help="Unchecked (recommended): streams live directly from your Phone, Tablet, or Laptop camera.",
+            )
+            if use_host:
+                st.number_input(
+                    "Camera Device Index",
+                    min_value=0,
+                    max_value=8,
+                    step=1,
+                    key="live_cam_index",
+                )
+            st.number_input(
+                "Live Frame Cap (0 = continuous until Stop)",
+                min_value=0,
+                max_value=50000,
+                step=50,
+                key="live_max_frames",
+            )
+
+        if st.session_state["live_use_host_opencv"]:
+            if st.sidebar.button("Test Connection", icon=":material/sensors:", width="stretch"):
+                ok, msg, frame, meta = probe_live_camera_connection(
+                    mode="local_camera",
+                    camera_index=int(st.session_state["live_cam_index"]),
+                    stream_url="",
+                    default_fps=settings.video_default_fps,
+                )
+                st.session_state["live_connected"] = ok
+                st.session_state["live_status_msg"] = msg
+                st.session_state["live_preview_frame"] = frame
+                st.session_state["live_preview_meta"] = meta
+        else:
+            if st.sidebar.button("Refresh Live Frame", icon=":material/refresh:", width="stretch"):
+                st.session_state["live_capture_nonce"] = int(st.session_state.get("live_capture_nonce", 0)) + 1
+    else:
         st.sidebar.text_input(
-            "Stream URL (MJPEG / HTTP / RTSP)",
+            "Stream URL (RTSP / HTTP / MJPEG)",
             key="live_ip_url",
             type="password",
-            placeholder="http://192.168.1.50:8080/video",
-            help="Credentials in URLs are never written to SQLite or logs.",
+            placeholder="rtsp://user:pass@192.168.1.50:554/stream1",
+            help="Supports CCTV RTSP and phone IP Webcam HTTP/MJPEG URLs. Credentials are never logged.",
         )
         if st.session_state["live_ip_url"]:
             st.sidebar.markdown(
                 f'<div class="sb-chip">🔗 {sanitize_stream_url(st.session_state["live_ip_url"])}</div>',
                 unsafe_allow_html=True,
             )
-    else:
-        st.sidebar.caption("📸 Capture live webcam snapshots directly inside the viewport (Cloud & local compatible).")
 
-    if cam_type in ("Local Camera", "IP Webcam"):
         col_c1, col_c2 = st.sidebar.columns([1.2, 1.0])
         if col_c1.button("Test Connection", icon=":material/sensors:", width="stretch"):
-            mode_key = "local_camera" if cam_type == "Local Camera" else "ip_camera"
             ok, msg, frame, meta = probe_live_camera_connection(
-                mode=mode_key,
-                camera_index=int(st.session_state["live_cam_index"]),
+                mode="ip_camera",
+                camera_index=0,
                 stream_url=str(st.session_state["live_ip_url"]),
                 default_fps=settings.video_default_fps,
             )
@@ -804,15 +854,6 @@ else:
                 step=50,
                 key="live_max_frames",
             )
-    else:
-        st.sidebar.number_input(
-            "Live Frame Cap (0 = continuous until Stop)",
-            min_value=0,
-            max_value=50000,
-            step=50,
-            key="live_max_frames",
-            help="Unused for single-frame Browser Camera captures.",
-        )
 
     if st.session_state["live_connected"]:
         st.sidebar.success(f"✅ {st.session_state['live_status_msg']}")
@@ -1220,35 +1261,150 @@ with tab_setup:
             preview_media_slot = st.empty()
             processing_status_slot = st.empty()
 
-            if st.session_state["live_cam_type"] == "Browser Camera":
-                cam_snap = st.camera_input(
-                    "📸 Capture Browser Webcam Frame",
-                    key="browser_cam_capture",
-                    help="Works directly in desktop/mobile browsers on Streamlit Cloud.",
+            def _finalize_live_processor(status: str = "stopped") -> None:
+                proc = st.session_state.get("live_processor")
+                if proc is None:
+                    return
+                result = proc.finish(status=status)
+                last_img = st.session_state.get("live_last_annotated_bgr")
+                final_jpg = (
+                    _encode_preview_jpeg(last_img, max_width=960, quality=85)
+                    if last_img is not None
+                    else None
                 )
-                if cam_snap is not None:
-                    raw_arr = np.frombuffer(cam_snap.getvalue(), dtype=np.uint8)
-                    decoded = cv2.imdecode(raw_arr, cv2.IMREAD_COLOR)
-                    if decoded is not None and decoded.size > 0:
-                        bh, bw = decoded.shape[:2]
-                        st.session_state["live_preview_frame"] = decoded
-                        st.session_state["live_preview_meta"] = VideoMetadata(
-                            source_path="browser_camera:0",
-                            width=bw,
-                            height=bh,
-                            fps=15.0,
-                            total_frames=1,
-                            is_image_sequence=False,
-                        )
-                        st.session_state["live_connected"] = True
-                        st.session_state["live_status_msg"] = f"Captured browser frame ({bw}x{bh})."
+                durable_path = result.annotated_video_path
+                if durable_path and Path(durable_path).exists() and result.analytics.get("processed_frames", 0) > 1:
+                    _resolve_replay_video_source(durable_path)
+                st.session_state["active_session_id"] = result.session_id
+                st.session_state["last_snapshots"] = result.snapshot_paths
+                st.session_state["completed_live_run"] = {
+                    "session_id": result.session_id,
+                    "annotated_video_path": durable_path,
+                    "final_frame_jpeg": final_jpg,
+                    "analytics": result.analytics,
+                    "processing_fps": result.processing_fps,
+                    "status": result.status.upper(),
+                    "direction_label": _describe_crossing_arrow(scene_cfg.counting_direction),
+                }
+                st.session_state["live_processor"] = None
+                st.session_state["live_monitoring_active"] = False
+                st.session_state["live_run_requested"] = False
+                st.session_state["live_stop_requested"] = False
+
+            cam_choice = st.session_state["live_cam_type"]
+            use_device_stream = (
+                cam_choice == "Local Camera" and not bool(st.session_state.get("live_use_host_opencv"))
+            )
+
+            # Finalize active device-stream session immediately if Stop was clicked
+            if st.session_state.get("live_stop_requested") and st.session_state.get("live_processor") is not None:
+                _finalize_live_processor(status="stopped")
+                st.rerun()
 
             preview_frame = st.session_state.get("live_preview_frame")
             preview_meta = st.session_state.get("live_preview_meta")
             completed_live = st.session_state.get("completed_live_run")
             live_run_requested = bool(st.session_state.get("live_run_requested"))
 
-            if live_run_requested:
+            if use_device_stream and completed_live is None:
+                stream_mode = "monitoring" if st.session_state["live_monitoring_active"] else "preview"
+                if live_run_requested:
+                    st.session_state["live_run_requested"] = False
+                    commit_line_state(st.session_state)
+
+                if stream_mode == "preview" and preview_frame is not None and preview_meta is not None:
+                    preview_caption_slot.caption(
+                        f"📷 `device_camera`  •  📐 `{preview_meta.width}x{preview_meta.height}`  •  "
+                        f"`{_describe_crossing_arrow(scene_cfg.counting_direction)}`"
+                    )
+                    _render_interactive_preview(
+                        preview_frame=preview_frame,
+                        preview_meta=preview_meta,
+                        scene_cfg=scene_cfg,
+                        canvas_key="live_scene_canvas",
+                    )
+
+                cam_payload = live_camera_stream(
+                    mode=stream_mode,
+                    facing_mode="environment",
+                    ack_seq=int(st.session_state.get("live_ack_seq", 0)),
+                    annotated_b64=str(st.session_state.get("live_annotated_b64", "")),
+                    stats=st.session_state.get("live_last_stats"),
+                    capture_nonce=int(st.session_state.get("live_capture_nonce", 0)),
+                    max_width=640,
+                    jpeg_quality=0.72,
+                    key="live_device_camera_comp",
+                )
+
+                if isinstance(cam_payload, dict) and cam_payload.get("frame_b64"):
+                    incoming_seq = int(cam_payload.get("seq") or 0)
+                    last_ack = int(st.session_state.get("live_ack_seq", 0))
+                    if incoming_seq > last_ack:
+                        decoded = decode_base64_jpeg_bgr(str(cam_payload["frame_b64"]))
+                        if decoded is not None:
+                            dh, dw = decoded.shape[:2]
+                            st.session_state["live_ack_seq"] = incoming_seq
+                            if stream_mode == "preview":
+                                st.session_state["live_preview_frame"] = decoded
+                                st.session_state["live_preview_meta"] = VideoMetadata(
+                                    source_path="device_camera",
+                                    width=dw,
+                                    height=dh,
+                                    fps=15.0,
+                                    total_frames=0,
+                                    is_image_sequence=False,
+                                )
+                                st.session_state["live_connected"] = True
+                                st.session_state["live_status_msg"] = f"Live device camera ready ({dw}x{dh})."
+                                st.rerun()
+                            else:
+                                proc = st.session_state.get("live_processor")
+                                if proc is None:
+                                    commit_line_state(st.session_state)
+                                    scene_cfg = _build_scene_config()
+                                    settings.detector_confidence = float(st.session_state["scene_conf"])
+                                    proc = pipeline.start_live_session(
+                                        session_name="live_device_camera",
+                                        source_label="device_camera",
+                                        width=dw,
+                                        height=dh,
+                                        fps=15.0,
+                                        scene_config=scene_cfg,
+                                        max_frames=int(st.session_state["live_max_frames"]),
+                                    )
+                                    st.session_state["live_processor"] = proc
+                                    st.session_state["active_session_id"] = proc.session_id
+
+                                ann_bgr, stats = proc.process_frame(decoded)
+                                st.session_state["live_last_annotated_bgr"] = ann_bgr
+                                st.session_state["live_last_stats"] = stats
+                                st.session_state["live_annotated_b64"] = encode_bgr_jpeg_base64(
+                                    ann_bgr, max_width=720, quality=76
+                                )
+                                cap_target = int(st.session_state["live_max_frames"])
+                                if cap_target > 0 and int(stats["frame_index"]) >= cap_target:
+                                    _finalize_live_processor(status="completed")
+                                st.rerun()
+
+                last_stats = st.session_state.get("live_last_stats")
+                if stream_mode == "monitoring" and isinstance(last_stats, dict):
+                    processing_status_slot.markdown(
+                        f"""
+                        <div class="proc-status-bar">
+                          <b>🔴 LIVE</b> &nbsp;•&nbsp;
+                          #{last_stats['session_id']} &nbsp;•&nbsp;
+                          🎞️ {last_stats['frame_index']} &nbsp;•&nbsp;
+                          ⚡ {last_stats.get('processing_fps', 0.0):.1f} FPS &nbsp;•&nbsp;
+                          🚗 {last_stats['unique_vehicles']} &nbsp;•&nbsp;
+                          ✓ {last_stats['selected_count']} &nbsp;•&nbsp;
+                          🏠 {last_stats['inside']} &nbsp;•&nbsp;
+                          🅿️ {last_stats['parked']}
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+
+            elif live_run_requested and not use_device_stream:
                 st.session_state["live_run_requested"] = False
                 commit_line_state(st.session_state)
                 scene_cfg = _build_scene_config()
@@ -1258,17 +1414,7 @@ with tab_setup:
                 last_live_bgr = {"img": None}
                 live_completed = False
                 try:
-                    cam_choice = st.session_state["live_cam_type"]
-                    if cam_choice == "Browser Camera":
-                        if preview_frame is None:
-                            raise RuntimeError("Capture a Browser Camera frame above first.")
-                        live_src = BufferFrameSource(
-                            frames=[preview_frame],
-                            safe_label="browser_camera:0",
-                            source_type="browser_camera",
-                            default_fps=15.0,
-                        )
-                    elif cam_choice == "Local Camera":
+                    if cam_choice == "Local Camera":
                         live_src = LocalCameraSource(
                             camera_index=int(st.session_state["live_cam_index"]),
                             default_fps=settings.video_default_fps,
@@ -1279,7 +1425,7 @@ with tab_setup:
                             default_fps=settings.video_default_fps,
                         )
 
-                    cap_limit = 1 if cam_choice == "Browser Camera" else int(st.session_state["live_max_frames"])
+                    cap_limit = int(st.session_state["live_max_frames"])
                     last_live_ui_ts = {"t": 0.0}
 
                     def _on_live_frame(_idx: int, ann_bgr: np.ndarray, stats: dict) -> None:
@@ -1338,11 +1484,6 @@ with tab_setup:
                     live_completed = True
                 except Exception as exc:
                     safe_msg = sanitize_stream_url(str(exc))
-                    if "Unable to open camera source: local_camera" in safe_msg:
-                        safe_msg = (
-                            f"{safe_msg} — No host webcam detected on server "
-                            "(normal on Streamlit Cloud). Switch to 📸 Browser Camera or 🌐 IP Webcam."
-                        )
                     st.error(f"Live camera error: {safe_msg}")
                 finally:
                     if live_src is not None:
@@ -1399,8 +1540,7 @@ with tab_setup:
                 )
             else:
                 preview_media_slot.info(
-                    "📡 Select **Local Camera** / **IP Webcam** → click **Test Connection**, "
-                    "or select **📸 Browser Camera** to capture in browser."
+                    "📹 Enter an **RTSP / HTTP** stream URL in the sidebar and click **Test Connection** (or switch to **Local Camera**)."
                 )
 
             btn_start, btn_stop = st.columns(2)

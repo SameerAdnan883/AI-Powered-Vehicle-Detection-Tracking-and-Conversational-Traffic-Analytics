@@ -201,32 +201,57 @@ def test_physical_local_camera_hardware_if_available():
     assert frame is not None and frame.ndim == 3
 
 
-def test_buffer_frame_source_and_stop_exception_finalizes_session(tmp_path):
-    """Verify Browser Camera BufferFrameSource and graceful DB finalization on StopException."""
+def test_incremental_live_processor_and_stop_exception_finalizes_session(tmp_path):
+    """Verify LiveCameraSessionProcessor (device stream) and StopException DB finalization."""
     from streamlit.runtime.scriptrunner_utils.exceptions import StopException
-    from src.detection.video_source import BufferFrameSource
+    from src.detection.video_source import BaseVideoSource
 
-    frames = [np.zeros((240, 320, 3), dtype=np.uint8) for _ in range(3)]
-    bsrc = BufferFrameSource(frames, safe_label="browser_camera:0", source_type="browser_camera")
-
-    db_url = f"sqlite:///{tmp_path / 'browser_stop_test.db'}"
+    db_url = f"sqlite:///{tmp_path / 'live_incremental.db'}"
     settings = Settings(database_url=db_url, detector_device="cpu")
     db = DatabaseManager(db_url)
     pipeline = TrafficPipeline(settings=settings, db_manager=db)
 
-    # 1) Normal browser camera processing
-    res = pipeline.process_source(
-        source=bsrc,
-        session_name="live_browser_test",
+    # 1) Incremental LiveCameraSessionProcessor for phone/tablet/PC continuous device stream
+    proc = pipeline.start_live_session(
+        session_name="live_device_camera",
+        source_label="device_camera",
+        width=320,
+        height=240,
+        fps=15.0,
         save_annotated_video=False,
         snapshot_dir=None,
     )
-    assert res.status == "completed"
-    assert res.analytics["source_type"] == "browser_camera"
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    for idx in range(1, 4):
+        ann, stats = proc.process_frame(frame)
+        assert ann.shape == (240, 320, 3)
+        assert stats["frame_index"] == idx
+
+    res = proc.finish(status="stopped")
+    assert res.status == "stopped"
     assert res.analytics["processed_frames"] == 3
 
-    # 2) Simulated Streamlit StopException on frame 2 must finalize DB session as 'stopped' (not 'running')
-    bsrc2 = BufferFrameSource(frames, safe_label="browser_camera:0", source_type="browser_camera")
+    # 2) Simulated Streamlit StopException during CCTV/RTSP loop marks DB session 'stopped'
+    class _LoopSource(BaseVideoSource):
+        source_type = "ip_camera"
+
+        def __init__(self):
+            self._meta = VideoMetadata("rtsp://10.0.0.5:554/stream1", 320, 240, 20.0, 0)
+
+        @property
+        def safe_source_label(self):
+            return "rtsp://10.0.0.5:554/stream1"
+
+        @property
+        def metadata(self):
+            return self._meta
+
+        def iter_frames(self):
+            for i in range(1, 6):
+                yield i, (i - 1) * 0.05, frame
+
+        def release(self):
+            pass
 
     def _raise_stop(frame_idx, _img, _stats):
         if frame_idx >= 2:
@@ -234,7 +259,7 @@ def test_buffer_frame_source_and_stop_exception_finalizes_session(tmp_path):
 
     with pytest.raises(StopException):
         pipeline.process_source(
-            source=bsrc2,
+            source=_LoopSource(),
             session_name="live_stop_interrupt",
             save_annotated_video=False,
             snapshot_dir=None,
@@ -249,10 +274,37 @@ def test_buffer_frame_source_and_stop_exception_finalizes_session(tmp_path):
     db.dispose()
 
 
-def test_streamlit_live_camera_mode_browser_and_local_ui(monkeypatch):
-    """Verify Live Camera Mode in AppTest handles Local Camera fallback hints, Browser Camera, and queued Start/Stop."""
+def test_rtsp_cctv_capture_sets_tcp_and_buffer(monkeypatch):
+    """Verify IPCameraSource configures rtsp_transport;tcp and low buffer size for CCTV."""
+    import os
+
+    os.environ.pop("OPENCV_FFMPEG_CAPTURE_OPTIONS", None)
+    cap = _FakeVideoCapture("rtsp://admin:pw@192.168.1.50:554/cam", [np.zeros((240, 320, 3), dtype=np.uint8)])
+    recorded_props = {}
+
+    orig_set = cap.set
+
+    def _rec_set(prop, val):
+        recorded_props[prop] = val
+        return orig_set(prop, val)
+
+    cap.set = _rec_set
+    monkeypatch.setattr("src.detection.video_source.cv2.VideoCapture", lambda *_a, **_kw: cap)
+
+    src = IPCameraSource("rtsp://admin:pw@192.168.1.50:554/cam", reconnect_attempts=0)
+    assert os.environ.get("OPENCV_FFMPEG_CAPTURE_OPTIONS") == "rtsp_transport;tcp"
+    assert recorded_props.get(cv2.CAP_PROP_BUFFERSIZE) == 1.0
+    src.release()
+
+
+def test_streamlit_live_camera_mode_phone_tab_and_cctv_ui():
+    """Verify Browser Camera is removed and Local Camera (Phone/Tab/PC) + CCTV/IP Camera work in Streamlit UI."""
     from pathlib import Path
     from streamlit.testing.v1 import AppTest
+
+    app_src = Path("app.py").read_text()
+    assert "st.camera_input" not in app_src
+    assert "Browser Camera" not in app_src
 
     app_path = Path(__file__).resolve().parent.parent / "app.py"
     at = AppTest.from_file(str(app_path), default_timeout=25)
@@ -263,42 +315,21 @@ def test_streamlit_live_camera_mode_browser_and_local_ui(monkeypatch):
     mode_radio.set_value("LIVE CAMERA MODE").run()
     assert not at.exception
 
-    # Mock failed local webcam (like Streamlit Cloud headless Linux) -> clear user guidance
-    monkeypatch.setattr(
-        "src.detection.video_source.cv2.VideoCapture",
-        lambda *_a, **_kw: _FakeVideoCapture(0, [], fail_open=True),
-    )
-    test_btn = next(b for b in at.sidebar.button if b.label == "Test Connection")
-    test_btn.click().run()
-    assert not at.exception
-    assert at.session_state["live_connected"] is False
-    assert "Browser Camera" in at.session_state["live_status_msg"]
-
-    # Switch to Browser Camera and verify st.camera_input widget is present cleanly
+    # Only Local Camera (Phone/Tab/PC) and CCTV/IP Camera options exist (no Browser Camera)
     cam_sel = next(sb for sb in at.sidebar.selectbox if sb.label == "Camera Source Type")
-    assert "📸 Browser Camera" in cam_sel.options
-    cam_sel.set_value("📸 Browser Camera").run()
-    assert not at.exception
-    assert len(at.get("camera_input")) == 1
+    assert cam_sel.options == [
+        "📷 Local Camera (Phone / Tab / PC)",
+        "📹 CCTV / IP Camera (RTSP / HTTP)",
+    ]
+    assert len(at.get("camera_input")) == 0
 
-    # Verify queued Start Live Monitoring + Stop button disabled transitions work cleanly
-    start_btn = next(b for b in at.button if b.label == "Start Live Monitoring")
-    stop_btn = next(b for b in at.button if b.label == "Stop Live Monitoring")
-    assert start_btn.disabled is False
-    assert stop_btn.disabled is True
+    # Default Local Camera streams directly via live_camera_stream component without server-webcam error
+    assert at.session_state["live_use_host_opencv"] is False
+    assert len(at.error) == 0
 
-    # Simulate a captured Browser Camera frame and run full queued pipeline via Start Live Monitoring
-    at.session_state["live_preview_frame"] = np.zeros((240, 320, 3), dtype=np.uint8)
-    at.session_state["live_preview_meta"] = VideoMetadata(
-        source_path="browser_camera:0",
-        width=320,
-        height=240,
-        fps=15.0,
-        total_frames=1,
-        is_image_sequence=False,
-    )
-    start_btn.click().run()
-    assert not at.exception
-    assert at.session_state["completed_live_run"] is not None
-    assert at.session_state["completed_live_run"]["analytics"]["source_type"] == "browser_camera"
-    assert at.session_state["live_monitoring_active"] is False
+    # Verify live frontend supports Rear/Front switch + continuous acknowledged pumping
+    html_text = Path("src/components/live_camera_stream/frontend/index.html").read_text()
+    assert "getUserMedia" in html_text
+    assert 'facingMode: { ideal: facing }' in html_text
+    assert "environment" in html_text
+    assert "schedulePump" in html_text

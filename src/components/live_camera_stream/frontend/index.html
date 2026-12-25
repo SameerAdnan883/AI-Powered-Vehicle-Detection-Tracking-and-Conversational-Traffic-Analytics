@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    :root {
+      --cam-bg: #131D31;
+      --cam-border: #24324A;
+      --cam-hud: #0F172A;
+      --cam-text: #F8FAFC;
+      --cam-muted: #CBD5E1;
+      --cam-accent: #0EA5E9;
+      --cam-green: #4ADE80;
+      --cam-red: #F87171;
+    }
+    body.theme-light {
+      --cam-bg: #FFFFFF;
+      --cam-border: #CBD5E1;
+      --cam-hud: #F8FAFC;
+      --cam-text: #0F172A;
+      --cam-muted: #475569;
+      --cam-accent: #1D4ED8;
+      --cam-green: #166534;
+      --cam-red: #991B1B;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      background: transparent;
+      overflow: hidden;
+      width: 100%;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    .cam-shell {
+      width: 100%;
+      border: 1px solid var(--cam-border);
+      border-radius: 8px;
+      overflow: hidden;
+      background: var(--cam-bg);
+    }
+    .cam-toolbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 6px 10px;
+      background: var(--cam-hud);
+      border-bottom: 1px solid var(--cam-border);
+      color: var(--cam-muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+    }
+    .cam-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .cam-btn {
+      cursor: pointer;
+      border: 1px solid var(--cam-border);
+      background: var(--cam-bg);
+      color: var(--cam-text);
+      border-radius: 5px;
+      padding: 4px 8px;
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .cam-btn:hover {
+      border-color: var(--cam-accent);
+    }
+    .cam-stage {
+      position: relative;
+      width: 100%;
+      min-height: 220px;
+      background: #0B1120;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    video#rawVideo {
+      width: 100%;
+      height: auto;
+      display: block;
+      object-fit: contain;
+    }
+    canvas#displayCanvas {
+      width: 100%;
+      height: auto;
+      display: none;
+    }
+    .cam-overlay-msg {
+      position: absolute;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 18px;
+      background: rgba(11, 17, 32, 0.85);
+      color: #F8FAFC;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+  </style>
+</head>
+<body>
+  <div class="cam-shell" id="camShell">
+    <div class="cam-toolbar">
+      <span id="camStatus">📷 Initializing camera…</span>
+      <div class="cam-actions">
+        <button class="cam-btn" id="flipBtn" type="button" title="Switch Front / Rear camera">🔄 Rear / Front</button>
+        <button class="cam-btn" id="grabBtn" type="button" title="Capture current road view for line setup">🎯 Grab Frame</button>
+      </div>
+    </div>
+    <div class="cam-stage">
+      <video id="rawVideo" autoplay playsinline muted></video>
+      <canvas id="displayCanvas"></canvas>
+      <div class="cam-overlay-msg" id="errBox"></div>
+    </div>
+  </div>
+  <canvas id="captureCanvas" style="display:none;"></canvas>
+
+  <script>
+    const Streamlit = {
+      setComponentReady() {
+        window.parent.postMessage({ isStreamlitMessage: true, type: "streamlit:componentReady", apiVersion: 1 }, "*");
+      },
+      setFrameHeight(h) {
+        window.parent.postMessage({ isStreamlitMessage: true, type: "streamlit:setFrameHeight", height: h }, "*");
+      },
+      setComponentValue(val) {
+        window.parent.postMessage({ isStreamlitMessage: true, type: "streamlit:setComponentValue", value: val }, "*");
+      }
+    };
+
+    const rawVideo = document.getElementById("rawVideo");
+    const displayCanvas = document.getElementById("displayCanvas");
+    const displayCtx = displayCanvas.getContext("2d");
+    const captureCanvas = document.getElementById("captureCanvas");
+    const captureCtx = captureCanvas.getContext("2d");
+    const camStatusEl = document.getElementById("camStatus");
+    const errBoxEl = document.getElementById("errBox");
+    const flipBtn = document.getElementById("flipBtn");
+    const grabBtn = document.getElementById("grabBtn");
+
+    let activeStream = null;
+    let currentFacing = "environment";
+    let currentMode = "preview";
+    let maxWidth = 640;
+    let jpegQuality = 0.72;
+    let seqCounter = 0;
+    let lastSentSeq = 0;
+    let lastAckSeq = 0;
+    let lastSendTs = 0;
+    let lastNonce = -1;
+    let pumpTimer = null;
+    let autoPreviewSent = false;
+    let lastAnnotatedB64 = "";
+
+    function syncHeight() {
+      const shell = document.getElementById("camShell");
+      if (shell) {
+        Streamlit.setFrameHeight(Math.ceil(shell.getBoundingClientRect().height) + 4);
+      }
+    }
+    new ResizeObserver(syncHeight).observe(document.getElementById("camShell"));
+
+    function setError(msg) {
+      if (!msg) {
+        errBoxEl.style.display = "none";
+        errBoxEl.textContent = "";
+      } else {
+        errBoxEl.style.display = "flex";
+        errBoxEl.textContent = msg;
+      }
+      syncHeight();
+    }
+
+    async function startCamera(facing) {
+      if (activeStream) {
+        activeStream.getTracks().forEach((t) => t.stop());
+        activeStream = null;
+      }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        setError("Camera streaming requires HTTPS or localhost in a modern mobile/desktop browser.");
+        camStatusEl.textContent = "❌ Camera API unavailable";
+        return;
+      }
+      try {
+        setError("");
+        camStatusEl.textContent = `📷 Opening ${facing === "environment" ? "Rear" : "Front"} camera…`;
+        const constraints = {
+          audio: false,
+          video: {
+            facingMode: { ideal: facing },
+            width: { ideal: 1280 },
+            height: { ideal: 720 }
+          }
+        };
+        activeStream = await navigator.mediaDevices.getUserMedia(constraints);
+        rawVideo.srcObject = activeStream;
+        await rawVideo.play();
+        const track = activeStream.getVideoTracks()[0];
+        const s = track ? track.getSettings() : {};
+        const dims = s.width && s.height ? `${s.width}×${s.height}` : "LIVE";
+        camStatusEl.textContent = `${currentMode === "monitoring" ? "🔴 LIVE" : "📷 READY"} · ${facing === "environment" ? "Rear" : "Front"} · ${dims}`;
+        syncHeight();
+        if (currentMode === "preview" && !autoPreviewSent) {
+          autoPreviewSent = true;
+          setTimeout(() => sendFrame("preview_frame"), 180);
+        }
+        if (currentMode === "monitoring") {
+          schedulePump();
+        }
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        setError(`Unable to access device camera (${msg}). Allow camera permission in your browser settings and reload.`);
+        camStatusEl.textContent = "⚠️ Permission needed";
+      }
+    }
+
+    function captureCurrentJpeg() {
+      const vw = rawVideo.videoWidth || 0;
+      const vh = rawVideo.videoHeight || 0;
+      if (vw <= 0 || vh <= 0 || rawVideo.readyState < 2) return null;
+      const scale = vw > maxWidth ? maxWidth / vw : 1.0;
+      const cw = Math.max(1, Math.round(vw * scale));
+      const ch = Math.max(1, Math.round(vh * scale));
+      if (captureCanvas.width !== cw || captureCanvas.height !== ch) {
+        captureCanvas.width = cw;
+        captureCanvas.height = ch;
+      }
+      captureCtx.drawImage(rawVideo, 0, 0, cw, ch);
+      const dataUrl = captureCanvas.toDataURL("image/jpeg", jpegQuality);
+      return { dataUrl, width: cw, height: ch };
+    }
+
+    function sendFrame(kind) {
+      const snap = captureCurrentJpeg();
+      if (!snap) return false;
+      seqCounter += 1;
+      lastSentSeq = seqCounter;
+      lastSendTs = performance.now();
+      Streamlit.setComponentValue({
+        kind: kind,
+        seq: seqCounter,
+        frame_b64: snap.dataUrl,
+        width: snap.width,
+        height: snap.height,
+        facing_mode: currentFacing
+      });
+      return true;
+    }
+
+    function schedulePump() {
+      if (pumpTimer) {
+        clearTimeout(pumpTimer);
+        pumpTimer = null;
+      }
+      if (currentMode !== "monitoring" || !activeStream) return;
+
+      const elapsed = performance.now() - lastSendTs;
+      const inFlight = lastSentSeq > lastAckSeq && elapsed < 3500;
+      const delay = inFlight ? 80 : 35;
+
+      pumpTimer = setTimeout(() => {
+        if (currentMode !== "monitoring") return;
+        const now = performance.now();
+        if (lastSentSeq <= lastAckSeq || now - lastSendTs >= 3500) {
+          sendFrame("stream_frame");
+        }
+        schedulePump();
+      }, delay);
+    }
+
+    flipBtn.addEventListener("click", () => {
+      currentFacing = currentFacing === "environment" ? "user" : "environment";
+      autoPreviewSent = false;
+      startCamera(currentFacing);
+    });
+
+    grabBtn.addEventListener("click", () => {
+      sendFrame("preview_frame");
+    });
+
+    function paintAnnotatedFrame(b64) {
+      if (!b64 || b64 === lastAnnotatedB64) return;
+      lastAnnotatedB64 = b64;
+      const img = new Image();
+      img.onload = () => {
+        if (displayCanvas.width !== img.width || displayCanvas.height !== img.height) {
+          displayCanvas.width = img.width;
+          displayCanvas.height = img.height;
+        }
+        displayCtx.drawImage(img, 0, 0);
+        displayCanvas.style.display = "block";
+        rawVideo.style.display = "none";
+        syncHeight();
+      };
+      img.src = b64.startsWith("data:") ? b64 : "data:image/jpeg;base64," + b64;
+    }
+
+    window.addEventListener("message", (event) => {
+      if (!event.data || event.data.type !== "streamlit:render") return;
+      const args = event.data.args || {};
+      const theme = event.data.theme || null;
+      if (theme && theme.base === "light") {
+        document.body.classList.add("theme-light");
+      } else {
+        document.body.classList.remove("theme-light");
+      }
+
+      const prevMode = currentMode;
+      currentMode = args.mode || "preview";
+      maxWidth = Number(args.max_width || 640);
+      jpegQuality = Number(args.jpeg_quality || 0.72);
+      lastAckSeq = Number(args.ack_seq || 0);
+
+      const nonce = Number(args.capture_nonce || 0);
+      if (nonce !== lastNonce && lastNonce !== -1 && currentMode === "preview") {
+        sendFrame("preview_frame");
+      }
+      lastNonce = nonce;
+
+      if (currentMode === "monitoring") {
+        grabBtn.style.display = "none";
+        if (args.annotated_b64) {
+          paintAnnotatedFrame(args.annotated_b64);
+        }
+        camStatusEl.textContent = `🔴 LIVE · Frame ${lastAckSeq} · ${currentFacing === "environment" ? "Rear" : "Front"}`;
+        if (!activeStream) {
+          startCamera(currentFacing);
+        } else if (prevMode !== "monitoring" || lastSentSeq <= lastAckSeq) {
+          schedulePump();
+        }
+      } else {
+        grabBtn.style.display = "inline-block";
+        displayCanvas.style.display = "none";
+        rawVideo.style.display = "block";
+        lastAnnotatedB64 = "";
+        if (pumpTimer) {
+          clearTimeout(pumpTimer);
+          pumpTimer = null;
+        }
+        if (!activeStream) {
+          startCamera(args.facing_mode || currentFacing);
+        }
+      }
+      syncHeight();
+    });
+
+    Streamlit.setComponentReady();
+    syncHeight();
+  </script>
+</body>
+</html>
