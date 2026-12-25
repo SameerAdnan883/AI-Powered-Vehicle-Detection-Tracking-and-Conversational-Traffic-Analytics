@@ -1333,6 +1333,7 @@ with tab_setup:
                     capture_nonce=int(st.session_state.get("live_capture_nonce", 0)),
                     max_width=640,
                     jpeg_quality=0.72,
+                    compact=(stream_mode == "preview" and preview_frame is not None),
                     key="live_device_camera_comp",
                 )
 

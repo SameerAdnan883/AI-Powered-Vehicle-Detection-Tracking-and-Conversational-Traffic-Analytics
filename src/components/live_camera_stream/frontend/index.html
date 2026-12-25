@@ -77,7 +77,11 @@
       align-items: center;
       justify-content: center;
     }
-    video#rawVideo {
+    .cam-stage.compact {
+      height: 0;
+      min-height: 0;
+      overflow: hidden;
+    }
       width: 100%;
       height: auto;
       display: block;
@@ -144,6 +148,8 @@
     const grabBtn = document.getElementById("grabBtn");
 
     let activeStream = null;
+    let isStartingCamera = false;
+    let cameraEpoch = 0;
     let currentFacing = "environment";
     let currentMode = "preview";
     let maxWidth = 640;
@@ -176,12 +182,22 @@
       syncHeight();
     }
 
-    async function startCamera(facing) {
+    async function startCamera(facing, forceRestart = false) {
+      if (isStartingCamera && !forceRestart) {
+        return;
+      }
+      if (activeStream && !forceRestart) {
+        return;
+      }
+      cameraEpoch += 1;
+      const myEpoch = cameraEpoch;
+      isStartingCamera = true;
       if (activeStream) {
         activeStream.getTracks().forEach((t) => t.stop());
         activeStream = null;
       }
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        isStartingCamera = false;
         setError("Camera streaming requires HTTPS or localhost in a modern mobile/desktop browser.");
         camStatusEl.textContent = "❌ Camera API unavailable";
         return;
@@ -197,9 +213,23 @@
             height: { ideal: 720 }
           }
         };
-        activeStream = await navigator.mediaDevices.getUserMedia(constraints);
-        rawVideo.srcObject = activeStream;
-        await rawVideo.play();
+        const stream = await navigator.mediaDevices.getUserMedia(constraints);
+        if (myEpoch !== cameraEpoch) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        activeStream = stream;
+        rawVideo.srcObject = stream;
+        try {
+          await rawVideo.play();
+        } catch (playErr) {
+          if (playErr && playErr.name === "AbortError" && myEpoch !== cameraEpoch) {
+            return;
+          }
+          if (!rawVideo.videoWidth) {
+            throw playErr;
+          }
+        }
         const track = activeStream.getVideoTracks()[0];
         const s = track ? track.getSettings() : {};
         const dims = s.width && s.height ? `${s.width}×${s.height}` : "LIVE";
@@ -213,9 +243,14 @@
           schedulePump();
         }
       } catch (err) {
+        if (myEpoch !== cameraEpoch) return;
         const msg = err && err.message ? err.message : String(err);
         setError(`Unable to access device camera (${msg}). Allow camera permission in your browser settings and reload.`);
         camStatusEl.textContent = "⚠️ Permission needed";
+      } finally {
+        if (myEpoch === cameraEpoch) {
+          isStartingCamera = false;
+        }
       }
     }
 
@@ -276,7 +311,7 @@
     flipBtn.addEventListener("click", () => {
       currentFacing = currentFacing === "environment" ? "user" : "environment";
       autoPreviewSent = false;
-      startCamera(currentFacing);
+      startCamera(currentFacing, true);
     });
 
     grabBtn.addEventListener("click", () => {
@@ -322,15 +357,20 @@
       }
       lastNonce = nonce;
 
+      const stageEl = document.querySelector(".cam-stage");
+      const isCompact = Boolean(args.compact) && currentMode !== "monitoring";
+      if (stageEl) {
+        stageEl.classList.toggle("compact", isCompact);
+      }
       if (currentMode === "monitoring") {
         grabBtn.style.display = "none";
         if (args.annotated_b64) {
           paintAnnotatedFrame(args.annotated_b64);
         }
         camStatusEl.textContent = `🔴 LIVE · Frame ${lastAckSeq} · ${currentFacing === "environment" ? "Rear" : "Front"}`;
-        if (!activeStream) {
+        if (!activeStream && !isStartingCamera) {
           startCamera(currentFacing);
-        } else if (prevMode !== "monitoring" || lastSentSeq <= lastAckSeq) {
+        } else if (activeStream && (prevMode !== "monitoring" || lastSentSeq <= lastAckSeq)) {
           schedulePump();
         }
       } else {
@@ -342,7 +382,7 @@
           clearTimeout(pumpTimer);
           pumpTimer = null;
         }
-        if (!activeStream) {
+        if (!activeStream && !isStartingCamera) {
           startCamera(args.facing_mode || currentFacing);
         }
       }

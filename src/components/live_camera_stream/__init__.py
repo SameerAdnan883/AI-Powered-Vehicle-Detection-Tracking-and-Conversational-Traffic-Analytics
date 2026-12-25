@@ -63,6 +63,7 @@ def live_camera_stream(
     capture_nonce: int = 0,
     max_width: int = 640,
     jpeg_quality: float = 0.72,
+    compact: bool = False,
     key: str = "live_camera_stream",
 ) -> Optional[Dict[str, Any]]:
     """Render continuous getUserMedia camera streamer synced with backend inference ack_seq."""
@@ -75,6 +76,7 @@ def live_camera_stream(
         capture_nonce=int(capture_nonce),
         max_width=int(max_width),
         jpeg_quality=float(jpeg_quality),
+        compact=bool(compact),
         key=key,
         default=None,
     )
