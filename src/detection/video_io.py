@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import queue
 import re
+import shutil
+import struct
+import subprocess
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -222,3 +226,166 @@ class VideoWriter:
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self.close()
+
+
+_MOOV_CONTAINER_BOXES = {b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"dinf", b"udta"}
+
+
+def _patch_moov_chunk_offsets(buf: bytearray, start: int, end: int, delta: int) -> None:
+    """Recursively shift stco/co64 chunk offsets inside a moov box buffer."""
+    pos = start
+    while pos + 8 <= end:
+        box_size, box_type = struct.unpack_from(">I4s", buf, pos)
+        hdr = 8
+        if box_size == 1 and pos + 16 <= end:
+            box_size = struct.unpack_from(">Q", buf, pos + 8)[0]
+            hdr = 16
+        elif box_size == 0:
+            box_size = end - pos
+        if box_size < hdr or pos + box_size > end:
+            break
+
+        if box_type == b"stco" and box_size >= hdr + 8:
+            count = struct.unpack_from(">I", buf, pos + hdr + 4)[0]
+            entries_start = pos + hdr + 8
+            for i in range(count):
+                off_pos = entries_start + i * 4
+                if off_pos + 4 <= pos + box_size:
+                    old_off = struct.unpack_from(">I", buf, off_pos)[0]
+                    struct.pack_into(">I", buf, off_pos, old_off + delta)
+        elif box_type == b"co64" and box_size >= hdr + 8:
+            count = struct.unpack_from(">I", buf, pos + hdr + 4)[0]
+            entries_start = pos + hdr + 8
+            for i in range(count):
+                off_pos = entries_start + i * 8
+                if off_pos + 8 <= pos + box_size:
+                    old_off = struct.unpack_from(">Q", buf, off_pos)[0]
+                    struct.pack_into(">Q", buf, off_pos, old_off + delta)
+        elif box_type in _MOOV_CONTAINER_BOXES:
+            _patch_moov_chunk_offsets(buf, pos + hdr, pos + box_size, delta)
+
+        pos += box_size
+
+
+def relocate_moov_faststart(src_path: str | Path, dst_path: str | Path) -> Path:
+    """Copy MP4 while placing the `moov` atom before `mdat` for instant browser streaming."""
+    src = Path(src_path)
+    dst = Path(dst_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    file_size = src.stat().st_size
+
+    atoms: List[Tuple[bytes, int, int]] = []
+    with src.open("rb") as f:
+        pos = 0
+        while pos + 8 <= file_size:
+            f.seek(pos)
+            hdr = f.read(8)
+            if len(hdr) < 8:
+                break
+            box_size, box_type = struct.unpack(">I4s", hdr)
+            hdr_len = 8
+            if box_size == 1:
+                ext = f.read(8)
+                if len(ext) < 8:
+                    break
+                box_size = struct.unpack(">Q", ext)[0]
+                hdr_len = 16
+            elif box_size == 0:
+                box_size = file_size - pos
+            if box_size < hdr_len or pos + box_size > file_size:
+                break
+            atoms.append((box_type, pos, box_size))
+            pos += box_size
+
+    moov_idx = next((i for i, (t, _, _) in enumerate(atoms) if t == b"moov"), None)
+    mdat_idx = next((i for i, (t, _, _) in enumerate(atoms) if t == b"mdat"), None)
+
+    if moov_idx is None or mdat_idx is None or moov_idx < mdat_idx:
+        if src.resolve() != dst.resolve():
+            shutil.copy2(src, dst)
+        return dst
+
+    # Place moov immediately after ftyp (index 0) and shift chunk offsets by +len(moov)
+    insert_idx = 1 if (atoms and atoms[0][0] == b"ftyp") else 0
+    _, moov_off, moov_sz = atoms[moov_idx]
+
+    tmp_dst = dst.with_name(f".{dst.stem}_faststart_{os.getpid()}.mp4")
+    try:
+        with src.open("rb") as fin:
+            fin.seek(moov_off)
+            moov_buf = bytearray(fin.read(moov_sz))
+            _patch_moov_chunk_offsets(moov_buf, 0, len(moov_buf), len(moov_buf))
+
+            with tmp_dst.open("wb") as fout:
+                for i in range(insert_idx):
+                    _, a_off, a_sz = atoms[i]
+                    fin.seek(a_off)
+                    fout.write(fin.read(a_sz))
+                fout.write(moov_buf)
+                for i in range(insert_idx, len(atoms)):
+                    if i == moov_idx:
+                        continue
+                    _, a_off, a_sz = atoms[i]
+                    fin.seek(a_off)
+                    remaining = a_sz
+                    while remaining > 0:
+                        chunk = fin.read(min(remaining, 4 * 1024 * 1024))
+                        if not chunk:
+                            break
+                        fout.write(chunk)
+                        remaining -= len(chunk)
+        tmp_dst.replace(dst)
+    finally:
+        if tmp_dst.exists():
+            tmp_dst.unlink(missing_ok=True)
+    return dst
+
+
+def prepare_web_playable_mp4(
+    src_path: str | Path,
+    dst_path: Optional[str | Path] = None,
+) -> Path:
+    """Ensure MP4 uses browser-compatible H.264 + faststart moov atom for smooth Cloud streaming.
+
+    When `ffmpeg` is available (e.g. Streamlit Community Cloud via `packages.txt`),
+    transcodes/normalizes OpenCV output (`mp4v` or high-bitrate `avc1`) to
+    web-optimized H.264 (`yuv420p`, `-movflags +faststart`). Otherwise falls back
+    cleanly to pure-Python `moov` atom relocation (`relocate_moov_faststart`).
+    """
+    src = Path(src_path)
+    target = Path(dst_path) if dst_path is not None else src.with_name(f"{src.stem}_web.mp4")
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    ffmpeg_exe = shutil.which("ffmpeg")
+    if ffmpeg_exe:
+        tmp_out = target.with_name(f".{target.stem}_ffmpeg_{os.getpid()}.mp4")
+        cmd = [
+            ffmpeg_exe,
+            "-y",
+            "-i",
+            str(src),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            "-an",
+            str(tmp_out),
+        ]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+            if proc.returncode == 0 and tmp_out.exists() and tmp_out.stat().st_size > 0:
+                tmp_out.replace(target)
+                return target
+        except Exception:
+            pass
+        finally:
+            if tmp_out.exists():
+                tmp_out.unlink(missing_ok=True)
+
+    return relocate_moov_faststart(src, target)

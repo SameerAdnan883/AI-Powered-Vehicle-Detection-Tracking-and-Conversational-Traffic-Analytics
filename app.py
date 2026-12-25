@@ -34,6 +34,7 @@ from src.counting.line_counter import DIRECTION_DISPLAY_LABELS
 from src.database.connection import DatabaseManager
 from src.database.repository import TrafficRepository
 from src.detection.detector import VehicleDetector
+from src.detection.video_io import prepare_web_playable_mp4
 from src.detection.video_source import (
     IPCameraSource,
     LocalCameraSource,
@@ -203,6 +204,15 @@ def _cached_first_frame(video_path: str, file_mtime: float, default_fps: float):
     """Extract and cache the first valid frame without processing the entire video."""
     _ = file_mtime
     return extract_first_valid_frame(video_path, default_fps=default_fps)
+
+
+@st.cache_data(show_spinner=False, max_entries=6)
+def _get_web_playable_video_path(video_path: str, file_mtime: float, file_size: int) -> str:
+    """Prepare and cache a browser-streamable H.264 (+faststart) MP4 path once per processed run."""
+    _ = (file_mtime, file_size)
+    src = Path(video_path)
+    web_dst = src.with_name(f"{src.stem}_web.mp4")
+    return str(prepare_web_playable_mp4(src, web_dst))
 
 
 @st.cache_data(ttl=20, show_spinner=False)
@@ -399,7 +409,10 @@ if operating_mode == "VIDEO MODE":
             upload_dir = Path("data/uploads")
             upload_dir.mkdir(parents=True, exist_ok=True)
             dest = upload_dir / uploaded.name
-            dest.write_bytes(uploaded.read())
+            upload_sig = (uploaded.name, getattr(uploaded, "size", None))
+            if st.session_state.get("last_uploaded_sig") != upload_sig or not dest.exists():
+                dest.write_bytes(uploaded.getvalue())
+                st.session_state["last_uploaded_sig"] = upload_sig
             selected_video_path = str(dest)
     sync_video_source_line(st.session_state, selected_video_path)
 else:
@@ -662,7 +675,6 @@ with tab_setup:
                     preview_media_slot = st.empty()
                     processing_status_slot = st.empty()
                     processing_progress_slot = st.empty()
-                    replay_video_slot = st.empty()
 
                     preview_caption_slot.caption(
                         f"Processing: `{Path(selected_video_path).name}` | "
@@ -702,6 +714,7 @@ with tab_setup:
                             if total_f > 0:
                                 processing_progress_slot.progress(min(1.0, frame_idx / total_f))
 
+                    just_completed = False
                     try:
                         result = pipeline.process_video(
                             video_path=selected_video_path,
@@ -715,12 +728,19 @@ with tab_setup:
                             if last_frame_bgr["img"] is not None
                             else None
                         )
+                        playable_path = result.annotated_video_path
+                        if playable_path and Path(playable_path).exists():
+                            vid_stat = Path(playable_path).stat()
+                            playable_path = _get_web_playable_video_path(
+                                playable_path, vid_stat.st_mtime, vid_stat.st_size
+                            )
+
                         st.session_state["active_session_id"] = result.session_id
-                        st.session_state["last_video"] = result.annotated_video_path
+                        st.session_state["last_video"] = playable_path
                         st.session_state["last_snapshots"] = result.snapshot_paths
                         st.session_state["completed_video_run"] = {
                             "session_id": result.session_id,
-                            "annotated_video_path": result.annotated_video_path,
+                            "annotated_video_path": playable_path,
                             "final_frame_jpeg": final_jpg,
                             "analytics": result.analytics,
                             "elapsed_sec": result.elapsed_sec,
@@ -729,36 +749,14 @@ with tab_setup:
                             "config_signature": current_sig,
                             "direction_label": DIRECTION_DISPLAY_LABELS[scene_cfg.counting_direction],
                         }
-
-                        if final_jpg is not None:
-                            preview_media_slot.image(
-                                final_jpg,
-                                caption=f"Session #{result.session_id} — Final Processed Frame ({result.analytics.get('processed_frames', 0)} frames)",
-                                width="stretch",
-                            )
-                        processing_progress_slot.progress(1.0)
-                        processing_status_slot.markdown(
-                            f"""
-                            <div class="proc-status-bar">
-                              <b>STATUS:</b> {result.status.upper()} &nbsp;|&nbsp;
-                              <b>SESSION:</b> #{result.session_id} &nbsp;|&nbsp;
-                              <b>FRAMES:</b> {result.analytics.get('processed_frames', 0)} &nbsp;|&nbsp;
-                              <b>SPEED:</b> {result.processing_fps:.1f} FPS ({result.elapsed_sec:.2f}s) &nbsp;|&nbsp;
-                              <b>VEHICLES:</b> {result.analytics.get('total_vehicles_detected', 0)} &nbsp;|&nbsp;
-                              <b>COUNT ({DIRECTION_DISPLAY_LABELS[scene_cfg.counting_direction]}):</b> {result.analytics.get('total_vehicles_passed', 0)}
-                            </div>
-                            """,
-                            unsafe_allow_html=True,
-                        )
-                        if result.annotated_video_path and Path(result.annotated_video_path).exists():
-                            with replay_video_slot.container():
-                                st.markdown("**Processed Video Replay (Saved MP4)**")
-                                st.video(result.annotated_video_path)
+                        just_completed = True
                     except Exception as exc:
                         st.error(f"Video processing failed: {exc}")
                     finally:
                         st.session_state["video_processing_active"] = False
                         st.session_state["video_stop_requested"] = False
+                    if just_completed:
+                        st.rerun()
 
             elif completed_run is not None and completed_run.get("config_signature") == current_sig:
                 a = completed_run["analytics"]
@@ -789,7 +787,11 @@ with tab_setup:
                 vid_out = completed_run.get("annotated_video_path")
                 if vid_out and Path(vid_out).exists():
                     st.markdown("**Processed Video Replay (Saved MP4)**")
-                    st.video(vid_out)
+                    vid_stat = Path(vid_out).stat()
+                    cached_vid = _get_web_playable_video_path(
+                        vid_out, vid_stat.st_mtime, vid_stat.st_size
+                    ) if not str(vid_out).endswith("_web.mp4") else str(vid_out)
+                    st.video(cached_vid, format="video/mp4")
                 if st.button("Return to Interactive Counting Line Editor"):
                     st.session_state["completed_video_run"] = None
                     st.rerun()
