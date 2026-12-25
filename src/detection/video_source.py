@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Iterator, Optional, Tuple
+from typing import Iterator, Optional, Sequence, Tuple
 from urllib.parse import urlparse, urlunparse
 
 import cv2
@@ -255,6 +255,49 @@ class IPCameraSource(_OpenCVStreamSource):
         )
 
 
+class BufferFrameSource(BaseVideoSource):
+    """In-memory frame source for browser camera captures (`st.camera_input`)."""
+
+    def __init__(
+        self,
+        frames: Sequence[np.ndarray],
+        safe_label: str = "browser_camera:0",
+        source_type: str = "browser_camera",
+        default_fps: float = 15.0,
+    ) -> None:
+        valid_frames = [np.ascontiguousarray(f) for f in frames if f is not None and f.size > 0]
+        if not valid_frames:
+            raise ValueError("Browser camera capture contains no readable image frame.")
+        self._frames = valid_frames
+        self.source_type = source_type
+        self._safe_label = safe_label
+        h, w = valid_frames[0].shape[:2]
+        self._fps = float(default_fps) if default_fps > 0 else 15.0
+        self._metadata = VideoMetadata(
+            source_path=safe_label,
+            width=w,
+            height=h,
+            fps=self._fps,
+            total_frames=len(valid_frames),
+            is_image_sequence=False,
+        )
+
+    @property
+    def safe_source_label(self) -> str:
+        return self._safe_label
+
+    @property
+    def metadata(self) -> VideoMetadata:
+        return self._metadata
+
+    def iter_frames(self) -> Iterator[Tuple[int, float, np.ndarray]]:
+        for idx, frame in enumerate(self._frames, start=1):
+            yield idx, (idx - 1) / self._fps, frame
+
+    def release(self) -> None:
+        self._frames = []
+
+
 def extract_first_valid_frame(
     source_path: str | Path, default_fps: float = 25.0
 ) -> Tuple[VideoMetadata, np.ndarray]:
@@ -306,6 +349,11 @@ def probe_live_camera_connection(
         )
     except Exception as exc:
         safe_err = sanitize_stream_url(str(exc))
+        if mode == "local_camera" and "Unable to open camera source" in safe_err:
+            safe_err = (
+                f"{safe_err} — No host webcam accessible here "
+                "(normal on Streamlit Cloud). Switch to 📸 Browser Camera or 🌐 IP Webcam."
+            )
         return False, safe_err, None, None
     finally:
         if src is not None:

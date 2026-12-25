@@ -353,6 +353,21 @@ class TrafficPipeline:
             except Exception:
                 self.repository.fail_session(session_id, processed_frames=processed)
                 raise
+            except BaseException:
+                # Handles Streamlit StopException / KeyboardInterrupt without leaving session 'running'.
+                try:
+                    self.repository.complete_session(
+                        session_id,
+                        processed_frames=processed,
+                        status="stopped",
+                        config_updates={
+                            "opposite_direction_count": line_counter.opposite_count,
+                            "opposite_by_category": line_counter.opposite_category_counts,
+                        },
+                    )
+                except Exception:
+                    pass
+                raise
         finally:
             if writer is not None:
                 writer.close()

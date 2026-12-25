@@ -199,3 +199,106 @@ def test_physical_local_camera_hardware_if_available():
     if not ok:
         pytest.skip(f"Physical local camera unavailable: {msg}")
     assert frame is not None and frame.ndim == 3
+
+
+def test_buffer_frame_source_and_stop_exception_finalizes_session(tmp_path):
+    """Verify Browser Camera BufferFrameSource and graceful DB finalization on StopException."""
+    from streamlit.runtime.scriptrunner_utils.exceptions import StopException
+    from src.detection.video_source import BufferFrameSource
+
+    frames = [np.zeros((240, 320, 3), dtype=np.uint8) for _ in range(3)]
+    bsrc = BufferFrameSource(frames, safe_label="browser_camera:0", source_type="browser_camera")
+
+    db_url = f"sqlite:///{tmp_path / 'browser_stop_test.db'}"
+    settings = Settings(database_url=db_url, detector_device="cpu")
+    db = DatabaseManager(db_url)
+    pipeline = TrafficPipeline(settings=settings, db_manager=db)
+
+    # 1) Normal browser camera processing
+    res = pipeline.process_source(
+        source=bsrc,
+        session_name="live_browser_test",
+        save_annotated_video=False,
+        snapshot_dir=None,
+    )
+    assert res.status == "completed"
+    assert res.analytics["source_type"] == "browser_camera"
+    assert res.analytics["processed_frames"] == 3
+
+    # 2) Simulated Streamlit StopException on frame 2 must finalize DB session as 'stopped' (not 'running')
+    bsrc2 = BufferFrameSource(frames, safe_label="browser_camera:0", source_type="browser_camera")
+
+    def _raise_stop(frame_idx, _img, _stats):
+        if frame_idx >= 2:
+            raise StopException()
+
+    with pytest.raises(StopException):
+        pipeline.process_source(
+            source=bsrc2,
+            session_name="live_stop_interrupt",
+            save_annotated_video=False,
+            snapshot_dir=None,
+            frame_callback=_raise_stop,
+        )
+
+    repo = TrafficRepository(db)
+    sessions = repo.list_sessions()
+    stopped_sess = next(s for s in sessions if s.session_name == "live_stop_interrupt")
+    assert stopped_sess.status == "stopped"
+    assert stopped_sess.processed_frames == 2
+    db.dispose()
+
+
+def test_streamlit_live_camera_mode_browser_and_local_ui(monkeypatch):
+    """Verify Live Camera Mode in AppTest handles Local Camera fallback hints, Browser Camera, and queued Start/Stop."""
+    from pathlib import Path
+    from streamlit.testing.v1 import AppTest
+
+    app_path = Path(__file__).resolve().parent.parent / "app.py"
+    at = AppTest.from_file(str(app_path), default_timeout=25)
+    at.run()
+    assert not at.exception
+
+    mode_radio = next(r for r in at.sidebar.radio if r.label == "Operating Mode")
+    mode_radio.set_value("LIVE CAMERA MODE").run()
+    assert not at.exception
+
+    # Mock failed local webcam (like Streamlit Cloud headless Linux) -> clear user guidance
+    monkeypatch.setattr(
+        "src.detection.video_source.cv2.VideoCapture",
+        lambda *_a, **_kw: _FakeVideoCapture(0, [], fail_open=True),
+    )
+    test_btn = next(b for b in at.sidebar.button if b.label == "Test Connection")
+    test_btn.click().run()
+    assert not at.exception
+    assert at.session_state["live_connected"] is False
+    assert "Browser Camera" in at.session_state["live_status_msg"]
+
+    # Switch to Browser Camera and verify st.camera_input widget is present cleanly
+    cam_sel = next(sb for sb in at.sidebar.selectbox if sb.label == "Camera Source Type")
+    assert "📸 Browser Camera" in cam_sel.options
+    cam_sel.set_value("📸 Browser Camera").run()
+    assert not at.exception
+    assert len(at.get("camera_input")) == 1
+
+    # Verify queued Start Live Monitoring + Stop button disabled transitions work cleanly
+    start_btn = next(b for b in at.button if b.label == "Start Live Monitoring")
+    stop_btn = next(b for b in at.button if b.label == "Stop Live Monitoring")
+    assert start_btn.disabled is False
+    assert stop_btn.disabled is True
+
+    # Simulate a captured Browser Camera frame and run full queued pipeline via Start Live Monitoring
+    at.session_state["live_preview_frame"] = np.zeros((240, 320, 3), dtype=np.uint8)
+    at.session_state["live_preview_meta"] = VideoMetadata(
+        source_path="browser_camera:0",
+        width=320,
+        height=240,
+        fps=15.0,
+        total_frames=1,
+        is_image_sequence=False,
+    )
+    start_btn.click().run()
+    assert not at.exception
+    assert at.session_state["completed_live_run"] is not None
+    assert at.session_state["completed_live_run"]["analytics"]["source_type"] == "browser_camera"
+    assert at.session_state["live_monitoring_active"] is False
