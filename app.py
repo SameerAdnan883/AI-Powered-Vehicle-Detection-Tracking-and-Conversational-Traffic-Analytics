@@ -256,17 +256,25 @@ def _build_command_center_css(theme_type: Optional[str]) -> str:
     }}
     .proc-status-bar {{
         font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-        font-size: 0.80rem;
-        line-height: 1.5;
+        font-size: 0.78rem;
+        line-height: 1.2;
+        height: 42px;
+        display: flex;
+        align-items: center;
+        white-space: nowrap;
+        overflow-x: auto;
         background-color: var(--vic-surface);
         border: 1px solid var(--vic-border);
         border-left: 4px solid var(--vic-success-text);
         border-radius: 6px;
-        padding: 10px 14px;
-        margin-top: 10px;
-        margin-bottom: 10px;
+        padding: 0 14px;
+        margin: 4px 0 10px 0;
         color: var(--vic-text);
         box-shadow: var(--vic-shadow);
+    }}
+    [data-testid="stCustomComponentV1"], iframe[title*="live_camera_stream"] {{
+        opacity: 1 !important;
+        transition: none !important;
     }}
     .zone-item-card {{
         display: flex;
@@ -1313,36 +1321,14 @@ with tab_setup:
                     st.session_state["live_run_requested"] = False
                     commit_line_state(st.session_state)
 
-                if stream_mode == "preview" and preview_frame is not None and preview_meta is not None:
-                    preview_caption_slot.caption(
-                        f"📷 `device_camera`  •  📐 `{preview_meta.width}x{preview_meta.height}`  •  "
-                        f"`{_describe_crossing_arrow(scene_cfg.counting_direction)}`"
-                    )
-                    _render_interactive_preview(
-                        preview_frame=preview_frame,
-                        preview_meta=preview_meta,
-                        scene_cfg=scene_cfg,
-                        canvas_key="live_scene_canvas",
-                    )
-
-                cam_payload = live_camera_stream(
-                    mode=stream_mode,
-                    facing_mode="environment",
-                    ack_seq=int(st.session_state.get("live_ack_seq", 0)),
-                    annotated_b64=str(st.session_state.get("live_annotated_b64", "")),
-                    stats=st.session_state.get("live_last_stats"),
-                    capture_nonce=int(st.session_state.get("live_capture_nonce", 0)),
-                    max_width=640,
-                    jpeg_quality=0.72,
-                    compact=(stream_mode == "preview" and preview_frame is not None),
-                    key="live_device_camera_comp",
-                )
-
-                if isinstance(cam_payload, dict) and cam_payload.get("frame_b64"):
-                    incoming_seq = int(cam_payload.get("seq") or 0)
+                # Process any new frame from st.session_state BEFORE rendering UI/component
+                # so status bar, annotated canvas, and Stop button stay 100% in sync with zero st.rerun() bounce.
+                pending_payload = st.session_state.get("live_device_camera_comp")
+                if isinstance(pending_payload, dict) and pending_payload.get("frame_b64"):
+                    incoming_seq = int(pending_payload.get("seq") or 0)
                     last_ack = int(st.session_state.get("live_ack_seq", 0))
                     if incoming_seq > last_ack:
-                        decoded = decode_base64_jpeg_bgr(str(cam_payload["frame_b64"]))
+                        decoded = decode_base64_jpeg_bgr(str(pending_payload["frame_b64"]))
                         if decoded is not None:
                             dh, dw = decoded.shape[:2]
                             st.session_state["live_ack_seq"] = incoming_seq
@@ -1358,7 +1344,8 @@ with tab_setup:
                                 )
                                 st.session_state["live_connected"] = True
                                 st.session_state["live_status_msg"] = f"Live device camera ready ({dw}x{dh})."
-                                st.rerun()
+                                preview_frame = decoded
+                                preview_meta = st.session_state["live_preview_meta"]
                             else:
                                 proc = st.session_state.get("live_processor")
                                 if proc is None:
@@ -1387,25 +1374,59 @@ with tab_setup:
                                 cap_target = int(st.session_state["live_max_frames"])
                                 if cap_target > 0 and int(stats["frame_index"]) >= cap_target:
                                     _finalize_live_processor(status="completed")
-                                st.rerun()
+                                    st.rerun()
 
-                last_stats = st.session_state.get("live_last_stats")
-                if stream_mode == "monitoring" and isinstance(last_stats, dict):
-                    processing_status_slot.markdown(
-                        f"""
-                        <div class="proc-status-bar">
-                          <b>🔴 LIVE</b> &nbsp;•&nbsp;
-                          #{last_stats['session_id']} &nbsp;•&nbsp;
-                          🎞️ {last_stats['frame_index']} &nbsp;•&nbsp;
-                          ⚡ {last_stats.get('processing_fps', 0.0):.1f} FPS &nbsp;•&nbsp;
-                          🚗 {last_stats['unique_vehicles']} &nbsp;•&nbsp;
-                          ✓ {last_stats['selected_count']} &nbsp;•&nbsp;
-                          🏠 {last_stats['inside']} &nbsp;•&nbsp;
-                          🅿️ {last_stats['parked']}
-                        </div>
-                        """,
-                        unsafe_allow_html=True,
+                if stream_mode == "monitoring":
+                    last_stats = st.session_state.get("live_last_stats")
+                    if isinstance(last_stats, dict):
+                        processing_status_slot.markdown(
+                            f"""
+                            <div class="proc-status-bar">
+                              <b>🔴 LIVE</b> &nbsp;•&nbsp;
+                              #{last_stats['session_id']} &nbsp;•&nbsp;
+                              🎞️ {last_stats['frame_index']} &nbsp;•&nbsp;
+                              ⚡ {last_stats.get('processing_fps', 0.0):.1f} FPS &nbsp;•&nbsp;
+                              🚗 {last_stats['unique_vehicles']} &nbsp;•&nbsp;
+                              ✓ {last_stats['selected_count']} &nbsp;•&nbsp;
+                              🏠 {last_stats['inside']} &nbsp;•&nbsp;
+                              🅿️ {last_stats['parked']}
+                            </div>
+                            """,
+                            unsafe_allow_html=True,
+                        )
+                    else:
+                        processing_status_slot.markdown(
+                            """
+                            <div class="proc-status-bar">
+                              <b>🔴 LIVE</b> &nbsp;•&nbsp; Initializing stream &amp; detector…
+                            </div>
+                            """,
+                            unsafe_allow_html=True,
+                        )
+                elif preview_frame is not None and preview_meta is not None:
+                    preview_caption_slot.caption(
+                        f"📷 `device_camera`  •  📐 `{preview_meta.width}x{preview_meta.height}`  •  "
+                        f"`{_describe_crossing_arrow(scene_cfg.counting_direction)}`"
                     )
+                    _render_interactive_preview(
+                        preview_frame=preview_frame,
+                        preview_meta=preview_meta,
+                        scene_cfg=scene_cfg,
+                        canvas_key="live_scene_canvas",
+                    )
+
+                live_camera_stream(
+                    mode=stream_mode,
+                    facing_mode="environment",
+                    ack_seq=int(st.session_state.get("live_ack_seq", 0)),
+                    annotated_b64=str(st.session_state.get("live_annotated_b64", "")),
+                    stats=st.session_state.get("live_last_stats"),
+                    capture_nonce=int(st.session_state.get("live_capture_nonce", 0)),
+                    max_width=640,
+                    jpeg_quality=0.72,
+                    compact=(stream_mode == "preview" and preview_frame is not None),
+                    key="live_device_camera_comp",
+                )
 
             elif live_run_requested and not use_device_stream:
                 st.session_state["live_run_requested"] = False

@@ -327,9 +327,21 @@ def test_streamlit_live_camera_mode_phone_tab_and_cctv_ui():
     assert at.session_state["live_use_host_opencv"] is False
     assert len(at.error) == 0
 
-    # Verify live frontend supports Rear/Front switch + continuous acknowledged pumping
+    # Verify live frontend supports Rear/Front switch + continuous acknowledged pumping + fixed 16:9 stage
     html_text = Path("src/components/live_camera_stream/frontend/index.html").read_text()
     assert "getUserMedia" in html_text
     assert 'facingMode: { ideal: facing }' in html_text
     assert "environment" in html_text
     assert "schedulePump" in html_text
+    assert "aspect-ratio: 16 / 9" in html_text
+    assert "lastSentHeight" in html_text
+
+    # Regression check: monitoring processes frames cleanly without unconditional per-frame st.rerun() bounce
+    assert app_src.count("proc.process_frame(decoded)") == 1
+    app_lines = app_src.splitlines()
+    proc_line_idx = next(i for i, ln in enumerate(app_lines) if "proc.process_frame(decoded)" in ln)
+    tail_block = app_lines[proc_line_idx : proc_line_idx + 14]
+    rerun_lines = [ln for ln in tail_block if "st.rerun()" in ln]
+    assert len(rerun_lines) == 1
+    # Indented inside `if cap_target > 0 ...` only (not unconditional)
+    assert len(rerun_lines[0]) - len(rerun_lines[0].lstrip()) > 32
