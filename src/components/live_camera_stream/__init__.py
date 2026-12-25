@@ -56,6 +56,7 @@ def encode_bgr_jpeg_base64(
 
 def live_camera_stream(
     mode: str = "preview",
+    enabled: bool = False,
     facing_mode: str = "environment",
     ack_seq: int = 0,
     annotated_b64: Optional[str] = None,
@@ -69,6 +70,7 @@ def live_camera_stream(
     """Render continuous getUserMedia camera streamer synced with backend inference ack_seq."""
     return _COMPONENT_FUNC(
         mode=str(mode),
+        enabled=bool(enabled),
         facing_mode=str(facing_mode),
         ack_seq=int(ack_seq),
         annotated_b64=annotated_b64 or "",

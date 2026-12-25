@@ -221,3 +221,87 @@ def test_chatbot_live_ollama_grounding(tmp_path):
     assert resp.grounded is True
     assert "2" in resp.answer
     db.dispose()
+
+
+def test_langgraph_tools_and_all_ten_questions_route_correctly(tmp_path):
+    db, bot, sid = _seed_sample_db(tmp_path)
+    expected_tools = {
+        ("How many cars have passed the camera?", "get_counting_metrics_tool"),
+        ("How many trucks and buses have passed?", "get_counting_metrics_tool"),
+        ("Are there currently any cars parked?", "get_parking_status_tool"),
+        ("How many vehicles entered the monitored area?", "get_zone_flow_metrics_tool"),
+        ("How many vehicles exited the monitored area?", "get_zone_flow_metrics_tool"),
+        ("Which vehicle category has the highest count?", "get_vehicle_summary_tool"),
+        ("What is the total number of vehicles detected?", "get_vehicle_summary_tool"),
+        ("Can you provide a summary of vehicle activity?", "get_vehicle_summary_tool"),
+        ("How many vehicles are currently inside the monitored region?", "get_zone_flow_metrics_tool"),
+        ("What is the difference between the number of vehicles entering and exiting?", "get_zone_flow_metrics_tool"),
+    }
+    for q, tool_name in expected_tools:
+        resp = bot.ask(q, session_id=sid, use_llm=False, thread_id=f"q_{tool_name}")
+        assert resp.grounded is True
+        assert tool_name in resp.tools_called
+
+    avail = bot.list_available_tools()
+    assert len(avail) == 7
+    assert "run_safe_readonly_sql_tool" in avail
+    assert "switch_active_session_tool" in avail
+    db.dispose()
+
+
+def test_langgraph_greetings_capabilities_and_conversational_followups(tmp_path):
+    db, bot, sid = _seed_sample_db(tmp_path)
+
+    r_hi = bot.ask("Hello!", session_id=sid, use_llm=False, thread_id="conv_greet")
+    assert r_hi.intent == "greeting"
+    assert f"Session #{sid}" in r_hi.answer
+
+    r_cap = bot.ask("What can you do?", session_id=sid, use_llm=False, thread_id="conv_greet")
+    assert r_cap.intent == "capabilities"
+    assert "virtual counting line" in r_cap.answer.lower()
+
+    r_park = bot.ask("Are there currently any cars parked?", session_id=sid, use_llm=False, thread_id="conv_greet")
+    assert r_park.intent == "parking_status"
+
+    # Follow-up in same LangGraph MemorySaver thread inherits parking context cleanly
+    r_follow = bot.ask("what about trucks?", use_llm=False, thread_id="conv_greet")
+    assert r_follow.intent == "parking_status"
+    assert "get_parking_status_tool" in r_follow.tools_called
+
+    r_thx = bot.ask("thanks!", use_llm=False, thread_id="conv_greet")
+    assert r_thx.intent == "greeting"
+
+    hist = bot.get_history("conv_greet")
+    assert len(hist) == 10
+    assert hist[0]["role"] == "user" and hist[1]["role"] == "assistant"
+    db.dispose()
+
+
+def test_langgraph_session_switching_and_readonly_sql_tool(tmp_path):
+    db, bot, sid1 = _seed_sample_db(tmp_path)
+    repo = TrafficRepository(db)
+    sess2 = repo.create_session(
+        "cam_02", "cam_02.mp4", 960, 540, 25.0, 50, "yolo11n.pt", {"class_mapping_mode": "coco"}
+    )
+    repo.complete_session(sess2.id, 50)
+
+    r_list = bot.ask("List sessions", use_llm=False, thread_id="sess_conv")
+    assert "list_sessions_tool" in r_list.tools_called
+    assert f"Session {sid1}" in r_list.answer and f"Session {sess2.id}" in r_list.answer
+
+    r_sw = bot.ask(f"Switch to session {sid1}", use_llm=False, thread_id="sess_conv")
+    assert r_sw.active_session_id == sid1
+    assert "switch_active_session_tool" in r_sw.tools_called
+
+    # Next question without session_id inherits active_session_id from LangGraph checkpoint!
+    r_tot = bot.ask("What is the total number of vehicles detected?", use_llm=False, thread_id="sess_conv")
+    assert r_tot.active_session_id == sid1
+    assert "4" in r_tot.answer
+
+    # Read-only SQL tool safety check
+    sql_tool = bot.agent.tools["run_safe_readonly_sql_tool"]
+    ok_res = sql_tool.invoke({"sql_query": "SELECT COUNT(*) AS cnt FROM video_sessions"})
+    assert ok_res["available"] is True and ok_res["rows"][0]["cnt"] == 2
+    bad_res = sql_tool.invoke({"sql_query": "DROP TABLE video_sessions"})
+    assert bad_res["available"] is False
+    db.dispose()

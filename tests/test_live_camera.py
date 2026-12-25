@@ -315,24 +315,34 @@ def test_streamlit_live_camera_mode_phone_tab_and_cctv_ui():
     mode_radio.set_value("LIVE CAMERA MODE").run()
     assert not at.exception
 
-    # Only Local Camera (Phone/Tab/PC) and CCTV/IP Camera options exist (no Browser Camera)
+    # Only This Device Camera (Phone/Tab/PC) and CCTV/IP Stream options exist (no Browser Camera)
     cam_sel = next(sb for sb in at.sidebar.selectbox if sb.label == "Camera Source Type")
     assert cam_sel.options == [
-        "📷 Local Camera (Phone / Tab / PC)",
-        "📹 CCTV / IP Camera (RTSP / HTTP)",
+        "📱 This Device Camera (Phone / Tab / PC)",
+        "📹 CCTV / IP Stream (RTSP / HTTP)",
     ]
     assert len(at.get("camera_input")) == 0
 
-    # Default Local Camera streams directly via live_camera_stream component without server-webcam error
+    # Default Local Camera stays OFF (standby) until user explicitly clicks Turn On / Start Monitoring
     assert at.session_state["live_use_host_opencv"] is False
+    assert at.session_state["live_device_camera_enabled"] is False
     assert len(at.error) == 0
 
-    # Verify live frontend supports Rear/Front switch + continuous acknowledged pumping + fixed 16:9 stage
+    # Clicking Turn On Camera Preview enables camera; Turn Off Camera releases it again
+    turn_on_btn = next(b for b in at.button if b.label == "Turn On Camera Preview")
+    turn_on_btn.click().run()
+    assert at.session_state["live_device_camera_enabled"] is True
+    turn_off_btn = next(b for b in at.button if b.label == "Turn Off Camera")
+    turn_off_btn.click().run()
+    assert at.session_state["live_device_camera_enabled"] is False
+
+    # Verify live frontend supports Rear/Front switch + continuous pumped frames + explicit stopCamera cleanup
     html_text = Path("src/components/live_camera_stream/frontend/index.html").read_text()
     assert "getUserMedia" in html_text
     assert 'facingMode: { ideal: facing }' in html_text
     assert "environment" in html_text
     assert "schedulePump" in html_text
+    assert "stopCamera" in html_text
     assert "aspect-ratio: 16 / 9" in html_text
     assert "lastSentHeight" in html_text
 

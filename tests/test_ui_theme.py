@@ -111,43 +111,51 @@ def test_full_dashboard_renders_cleanly_in_dark_and_light_modes(monkeypatch):
         assert not at.exception
 
         md_all = "\n".join(m.value for m in at.markdown)
-        assert "VEHICLE INTELLIGENCE COMMAND CENTER" in md_all
-        assert "SYSTEM: OPERATIONAL" in md_all
-        assert "MODE: VIDEO MODE" in md_all
+        assert "Vehicle Intelligence" in md_all
+        assert "Command Center" in md_all
         assert "DETECTOR:" in md_all
         assert "TRACKER: BYTETRACK" in md_all
         assert "DB: SQLITE WAL" in md_all
-        assert "LLM:" in md_all
+        assert ".st-key-vic_chat_dock" in md_all
+        assert "--vic-chat-accent:" in md_all
+        assert "vic-chat-dance" in md_all
         assert "Developed by Sameer Adnan" in md_all
         assert "Contact: +91 8197359747" in md_all
 
         if mode == "light":
             assert "--vic-surface: #FFFFFF;" in md_all
             assert "--vic-text: #0F172A;" in md_all
+            assert "--vic-chat-accent: #0284C7;" in md_all
         else:
             assert "--vic-surface: #131D31;" in md_all
             assert "--vic-text: #F8FAFC;" in md_all
+            assert "--vic-chat-accent: #00BBF9;" in md_all
 
-        # Verify tab labels & Chatbot interaction still operate cleanly
+        # Verify 3 main tabs, auto-opened greeting + example options, and direct chat_input
         tab_labels = [t.label for t in at.tabs]
         assert tab_labels == [
-            "1. Scene Setup",
-            "2. Analytics Overview",
-            "3. Tracks & Events",
-            "4. Conversational Chatbot",
+            "🛣️ Road Setup",
+            "📊 Traffic Summary",
+            "📋 Vehicle Logs",
         ]
-
-        ask_btn = next(b for b in at.button if b.label == "Ask Chatbot")
-        q_input = next(t for t in at.text_input if t.label == "Your Question")
-        q_input.set_value("How many vehicles were detected?").run()
-        ask_btn = next(b for b in at.button if b.label == "Ask Chatbot")
-        ask_btn.click().run()
+        assert at.session_state["chat_open"] is False
+        open_btn = next(b for b in at.button if b.key == "vic_chat_open_btn")
+        open_btn.click().run()
         assert not at.exception
-        assert any("**Answer:**" in m.value for m in at.markdown)
+        assert at.session_state["chat_open"] is True
+        md_open = "\n".join(m.value for m in at.markdown)
+        assert "Hello! Nice to meet you" in md_open
+        assert not any(b.label in ("👋 Hi", "🚗 Cars", "🅿️ Parked", "📊 Summary") for b in at.button)
+
+        chat_in = next(c for c in at.chat_input)
+        chat_in.set_value("How many vehicles were detected?").run()
+        assert not at.exception
+        assert at.session_state["chat_last_response"]["intent"] == "total_detected"
+        assert "unique vehicles" in at.session_state["chat_last_response"]["answer"].lower()
 
 
 def test_minimal_symbol_ui_popovers_dropdowns_and_segmented_controls():
-    """Verify minimal command UI uses popovers, dropdowns, segmented bars, and compact sidebar."""
+    """Verify minimal command UI uses compact Nature chat dock, symbol controls, and fullscreen toggle."""
     app_path = Path(__file__).resolve().parent.parent / "app.py"
     at = AppTest.from_file(str(app_path), default_timeout=20)
     at.run()
@@ -155,16 +163,16 @@ def test_minimal_symbol_ui_popovers_dropdowns_and_segmented_controls():
 
     # Sidebar dropdowns and brand bar present
     sb_md = "\n".join(m.value for m in at.sidebar.markdown)
-    assert "VIC · INPUTS" in sb_md
+    assert "VIC · Control Panel" in sb_md
     assert any(sb.label == "Video Source" for sb in at.sidebar.selectbox)
 
-    # Popovers used for technical details & chatbot presets without main-canvas clutter
+    # Top toolbar popovers present
     popover_labels = [p.proto.popover.label for p in at.get("popover")]
     assert "Specs" in popover_labels
-    assert "Prompts" in popover_labels
-    assert "LLM" in popover_labels
+    assert "Parking (0)" in popover_labels
+    assert "AI Settings" in popover_labels
 
-    # Segmented control in Tracks & Events works cleanly across views & category filter
+    # Segmented control in Vehicle Logs works cleanly across views & category filter
     seg_events = next(s for s in at.segmented_control if s.label == "Log Table View")
     seg_events.set_value("🔢 Counting").run()
     assert not at.exception
@@ -172,13 +180,54 @@ def test_minimal_symbol_ui_popovers_dropdowns_and_segmented_controls():
     cat_dd.set_value("car").run()
     assert not at.exception
 
-    # Chatbot Audit popover appears cleanly after answering a question
-    q_input = next(t for t in at.text_input if t.label == "Your Question")
-    q_input.set_value("How many vehicles were detected?").run()
-    ask_btn = next(b for b in at.button if b.label == "Ask Chatbot")
-    ask_btn.click().run()
+    # Chatbot starts tucked inside the bottom-right Holo-Orb icon; click to open
+    assert at.session_state["chat_open"] is False
+    open_btn = next(b for b in at.button if b.key == "vic_chat_open_btn")
+    open_btn.click().run()
     assert not at.exception
-    assert "Audit" in [p.proto.popover.label for p in at.get("popover")]
+    assert at.session_state["chat_open"] is True
+
+    # Clicking one of the suggested chat questions answers immediately; 'Other' option exists
+    assert any(b.label == "Other - I will type my own question below" for b in at.button)
+    opt_btn = next(b for b in at.button if b.key == "pop_opt_0")
+    opt_btn.click().run()
+    assert not at.exception
+    assert at.session_state["chat_last_response"]["intent"] == "cars_passed"
+    assert any(e.label == "How It Answered" for e in at.expander)
+    assert "get_counting_metrics_tool" in (at.session_state["chat_last_response"].get("tools_called") or [])
+
+    # Icon-only New button creates a new thread cleanly
+    new_btn = next(b for b in at.button if b.key == "pop_new_chat")
+    new_btn.click().run()
+    assert len(at.session_state["chat_threads"]) == 2
+
+    # Same Holo-Orb icon toggles close and open cleanly when clicked again
+    close_via_icon = next(b for b in at.button if b.key == "vic_chat_open_btn")
+    close_via_icon.click().run()
+    assert at.session_state["chat_open"] is False
+    open_btn = next(b for b in at.button if b.key == "vic_chat_open_btn")
+    open_btn.click().run()
+    assert at.session_state["chat_open"] is True
+
+    # Minimize collapses dock back into the floating Holo-Orb icon; clicking reopens it
+    min_btn = next(b for b in at.button if b.key == "pop_min_btn")
+    min_btn.click().run()
+    assert at.session_state["chat_open"] is False
+    open_btn = next(b for b in at.button if b.key == "vic_chat_open_btn")
+    open_btn.click().run()
+    assert at.session_state["chat_open"] is True
+
+    # Full Screen expands cleanly and accepts direct chat_input with streaming & zero errors
+    fs_btn = next(b for b in at.button if b.key == "pop_fs_open")
+    fs_btn.click().run()
+    assert not at.exception
+    assert at.session_state["chat_fullscreen"] is True
+    assert any(b.key == "fs_fs_close" for b in at.button)
+
+    fs_chat_in = next(c for c in at.chat_input if c.key == "fs_chat_input")
+    fs_chat_in.set_value("Hello!").run()
+    assert not at.exception
+    assert at.session_state["chat_last_response"]["intent"] == "greeting"
 
 
 def test_removed_diagonal_move_buttons_and_clear_crossing_direction_labels():
@@ -195,7 +244,7 @@ def test_removed_diagonal_move_buttons_and_clear_crossing_direction_labels():
     assert "Reset Line" in btn_labels
 
     tool_radio = next(r for r in at.radio if r.label == "Canvas Interaction Mode")
-    assert list(tool_radio.options) == ["╱ Counting Line", "▢ Parking Box"]
+    assert list(tool_radio.options) == ["╱ Count Line", "▢ Park Bay"]
 
     # Direct line-body drag + floating shape affordances present in HTML5 canvas without Move button
     html_text = Path("src/components/counting_line_canvas/frontend/index.html").read_text()

@@ -243,28 +243,26 @@ def test_app_persists_multi_zone_parking_across_reruns():
     assert len(at.session_state["scene_parking_zones"]) == 2
 
 
-def test_expanders_collapsed_by_default_and_footer_credit_present():
-    """Verify both new expanders start collapsed, work interactively, and show the footer credit."""
+def test_toolbar_popovers_and_footer_credit_present():
+    """Verify Road Setup top-bar popovers work interactively, preserve zones, and show the footer credit."""
     app_path = Path(__file__).resolve().parent.parent / "app.py"
     at = AppTest.from_file(str(app_path), default_timeout=20)
     at.run()
     assert not at.exception
 
-    exp_by_label = {e.label: e for e in at.expander}
-    assert "PARKING ZONE EDITOR" in exp_by_label
-    assert "DETECTOR & TEMPORAL PROCESSING PARAMETERS" in exp_by_label
-    assert exp_by_label["PARKING ZONE EDITOR"].proto.expanded is False
-    assert exp_by_label["DETECTOR & TEMPORAL PROCESSING PARAMETERS"].proto.expanded is False
+    pop_by_label = {p.proto.popover.label: p for p in at.get("popover")}
+    assert "Parking (0)" in pop_by_label
+    assert "AI Settings" in pop_by_label
 
-    # Controls inside each expander are present and functional while preserving zones
-    pz_exp = exp_by_label["PARKING ZONE EDITOR"]
-    param_exp = exp_by_label["DETECTOR & TEMPORAL PROCESSING PARAMETERS"]
-    assert any(b.label == "Clear All Zones" for b in pz_exp.button)
-    assert any(s.label == "Detection Confidence Threshold" for s in param_exp.slider)
-    assert any(s.label == "Parking Stationary Duration Threshold (sec)" for s in param_exp.slider)
-    assert any(s.label == "Parking Stationary Radius (px)" for s in param_exp.slider)
+    # Controls inside each popover are present and functional while preserving zones
+    pz_pop = pop_by_label["Parking (0)"]
+    param_pop = pop_by_label["AI Settings"]
+    assert any(b.label == "Clear All Zones" for b in pz_pop.button)
+    assert any(s.label == "AI Detection Certainty" for s in param_pop.slider)
+    assert any(s.label == "Parked Wait Time (sec)" for s in param_pop.slider)
+    assert any(s.label == "Movement Tolerance (px)" for s in param_pop.slider)
 
-    # Controls inside parameters expander work and preserve zone state across reruns
+    # Controls inside AI Settings popover work and preserve zone state across reruns
     apply_canvas_event(
         at.session_state,
         {
@@ -277,15 +275,15 @@ def test_expanders_collapsed_by_default_and_footer_credit_present():
             "event_id": "exp_z1",
         },
     )
-    conf_slider = next(s for s in param_exp.slider if s.label == "Detection Confidence Threshold")
+    conf_slider = next(s for s in param_pop.slider if s.label == "AI Detection Certainty")
     conf_slider.set_value(0.60).run()
     assert not at.exception
     assert at.session_state["scene_conf"] == 0.60
     assert len(at.session_state["scene_parking_zones"]) == 1
 
-    # Zone controls inside PARKING ZONE EDITOR work when zones exist
-    pz_exp_after = next(e for e in at.expander if e.label == "PARKING ZONE EDITOR")
-    clear_btn = next(b for b in pz_exp_after.button if b.label == "Clear All Zones")
+    # Zone controls inside Parking popover reflect updated count and work cleanly
+    pz_pop_after = next(p for p in at.get("popover") if p.proto.popover.label == "Parking (1)")
+    clear_btn = next(b for b in pz_pop_after.button if b.label == "Clear All Zones")
     clear_btn.click().run()
     assert not at.exception
     assert at.session_state["scene_parking_zones"] == []

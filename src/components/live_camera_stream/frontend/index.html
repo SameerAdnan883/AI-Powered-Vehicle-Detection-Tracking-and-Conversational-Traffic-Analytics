@@ -119,10 +119,10 @@
 <body>
   <div class="cam-shell" id="camShell">
     <div class="cam-toolbar">
-      <span id="camStatus">📷 Initializing camera…</span>
+      <span id="camStatus" title="Live camera stream status">📷 Initializing camera…</span>
       <div class="cam-actions">
-        <button class="cam-btn" id="flipBtn" type="button" title="Switch Front / Rear camera">🔄 Rear / Front</button>
-        <button class="cam-btn" id="grabBtn" type="button" title="Capture current road view for line setup">🎯 Grab Frame</button>
+        <button class="cam-btn" id="flipBtn" type="button" title="Switch between rear road camera and front camera">🔄 Rear / Front</button>
+        <button class="cam-btn" id="grabBtn" type="button" title="Capture a still frame from this camera to draw your counting line and parking bays">🎯 Grab Frame</button>
       </div>
     </div>
     <div class="cam-stage">
@@ -193,6 +193,30 @@
         errBoxEl.style.display = "flex";
         errBoxEl.textContent = msg;
       }
+      syncHeight();
+    }
+
+    function stopCamera(statusText = "📷 Camera standby (off)") {
+      cameraEpoch += 1;
+      isStartingCamera = false;
+      autoPreviewSent = false;
+      if (pumpTimer) {
+        clearTimeout(pumpTimer);
+        pumpTimer = null;
+      }
+      if (activeStream) {
+        try {
+          activeStream.getTracks().forEach((t) => t.stop());
+        } catch (err) {}
+        activeStream = null;
+      }
+      try {
+        rawVideo.pause();
+      } catch (err) {}
+      rawVideo.srcObject = null;
+      rawVideo.style.display = "none";
+      displayCanvas.style.display = "none";
+      camStatusEl.textContent = statusText;
       syncHeight();
     }
 
@@ -360,13 +384,14 @@
       }
 
       const prevMode = currentMode;
-      currentMode = args.mode || "preview";
+      const isEnabled = Boolean(args.enabled) || args.mode === "monitoring";
+      currentMode = isEnabled ? (args.mode || "preview") : "idle";
       maxWidth = Number(args.max_width || 640);
       jpegQuality = Number(args.jpeg_quality || 0.72);
       lastAckSeq = Number(args.ack_seq || 0);
 
       const nonce = Number(args.capture_nonce || 0);
-      if (nonce !== lastNonce && lastNonce !== -1 && currentMode === "preview") {
+      if (nonce !== lastNonce && lastNonce !== -1 && currentMode === "preview" && activeStream) {
         sendFrame("preview_frame");
       }
       lastNonce = nonce;
@@ -376,8 +401,19 @@
       if (stageEl) {
         stageEl.classList.toggle("compact", isCompact);
       }
-      if (currentMode === "monitoring") {
+      if (currentMode === "idle") {
         grabBtn.style.display = "none";
+        flipBtn.style.display = "none";
+        if (activeStream || isStartingCamera || rawVideo.srcObject) {
+          stopCamera("📷 Camera off");
+        } else {
+          camStatusEl.textContent = "📷 Camera off";
+        }
+        setError("Camera is off. Click 'Turn On Camera' or 'Start Live Monitoring' when ready.");
+      } else if (currentMode === "monitoring") {
+        flipBtn.style.display = "inline-block";
+        grabBtn.style.display = "none";
+        setError("");
         if (args.annotated_b64) {
           paintAnnotatedFrame(args.annotated_b64);
         }
@@ -388,7 +424,9 @@
           schedulePump();
         }
       } else {
+        flipBtn.style.display = "inline-block";
         grabBtn.style.display = "inline-block";
+        setError("");
         displayCanvas.style.display = "none";
         rawVideo.style.display = "block";
         lastAnnotatedB64 = "";
@@ -402,6 +440,9 @@
       }
       syncHeight();
     });
+
+    window.addEventListener("pagehide", () => stopCamera("📷 Camera off"));
+    window.addEventListener("beforeunload", () => stopCamera("📷 Camera off"));
 
     Streamlit.setComponentReady();
     syncHeight();

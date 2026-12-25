@@ -113,12 +113,12 @@ def test_6_to_10_regression_survives_reruns_and_unrelated_controls():
     )
 
     # 6. Change detection confidence
-    conf_slider = next(s for s in at.slider if s.label == "Detection Confidence Threshold")
+    conf_slider = next(s for s in at.slider if s.label == "AI Detection Certainty")
     conf_slider.set_value(0.55).run()
     assert at.session_state["scene_line_current"] == custom_line
 
     # 7. Change parking threshold
-    park_slider = next(s for s in at.slider if s.label == "Parking Stationary Duration Threshold (sec)")
+    park_slider = next(s for s in at.slider if s.label == "Parked Wait Time (sec)")
     park_slider.set_value(18.5).run()
     assert at.session_state["scene_line_current"] == custom_line
 
@@ -128,7 +128,7 @@ def test_6_to_10_regression_survives_reruns_and_unrelated_controls():
     assert at.session_state["scene_line_current"] == custom_line
 
     # 9 & 10. Repeated Streamlit reruns (simulating tab switches / widget activity)
-    assert len(at.tabs) == 4
+    assert len(at.tabs) == 3
     for _ in range(5):
         at.run()
         assert not at.exception

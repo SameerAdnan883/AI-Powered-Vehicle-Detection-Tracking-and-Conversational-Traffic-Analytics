@@ -13,6 +13,8 @@ python-dotenv>=1.0.1
 
 # LLM & Conversational Layer
 requests>=2.31.0
+langgraph>=1.0.0
+langchain-core>=1.0.0
 
 # Application UI & Visualization
 streamlit>=1.35.0
