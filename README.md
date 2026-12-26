@@ -1,177 +1,161 @@
-# AI-Powered Vehicle Detection, Tracking & Conversational Traffic Analytics System
+# AI-Powered Vehicle Detection, Tracking & Conversational Traffic Analytics
 
-**Live Demo**:- https://vehicle-tracking-sameeradnan.streamlit.app/
+**Live App:** https://vehicle-tracking-sameeradnan.streamlit.app/
 
-**Vehicle Intelligence Command Center** — an end-to-end computer vision, multi-object tracking, directional traffic analytics, relational persistence, live camera monitoring, and grounded conversational AI system built for traffic surveillance videos (evaluated on **UA-DETRAC**).
-
----
-
-## Key Features
-
-- **Scene Setup & Interactive Multi-Zone Canvas (`app.py`, `src/components/counting_line_canvas/`):** Tab 1 extracts and caches the first valid video frame (preserving aspect ratio, resolution, and FPS) and overlays live YOLO11n detections (`Scene Setup` confidence slider updates preview immediately without reprocessing video). Directly on the image, users can:
-  - **Draw, move, and resize the virtual counting line** (`Draw Line`, `Move Line`, draggable `A`/`B` markers, `Reset Line`, `Diagonal Preset`) with `epoch` + `event_id` state persistence preventing Streamlit rerun snapback.
-  - **Create, resize (8 corner/edge handles), move, select, rename, and delete multiple independent parking zones** (`Zone 1`, `Zone 2`, …) in normalized `[0.0, 1.0]` coordinates with distinct per-zone boundary colors inside a collapsible **PARKING ZONE EDITOR** expander.
-  - Configure detector and temporal parameters inside a collapsed-by-default **DETECTOR & TEMPORAL PROCESSING PARAMETERS** expander and stream live annotated video frames directly into the preview container when **Confirm Configuration & Process Full Video** is pressed.
-- **Single-Direction Counting (`src/counting/line_counter.py`):** Configurable **SELECT COUNTING DIRECTION** (`Direction A -> B`, `Direction B -> A`, or `Both Directions`). Opposite-direction vehicles remain detected and tracked, while the primary counting metric counts only the selected direction (tracking opposite crossings separately in session metadata).
-- **Video Mode & Live Camera Mode (`src/detection/video_source.py`, `src/pipeline.py`):** Unified `BaseVideoSource` abstraction supporting **Video Mode** (`FileVideoSource` for MP4/AVI/image sequences) and **Live Camera Mode** (`LocalCameraSource` via OpenCV device index, and `IPCameraSource` for HTTP/MJPEG/RTSP streams with credential masking and automatic reconnection).
-- **Vehicle Detection & Documented Class Mapping (`src/detection/`):** Ultralytics `yolo11n.pt` inference (Apple MPS / CUDA / CPU) with model caching, MPS warm-up, COCO vehicle pre-filtering (`[1, 2, 3, 5, 7]`), explicit COCO-to-system category mapping (`car`, `bus`, `truck`, `motorcycle`, `bicycle`), and optional UA-DETRAC custom label-space mode (`car`, `bus`, `van`, `others`).
-- **ByteTrack Multi-Object Tracking (`src/tracking/`):** Pure NumPy/SciPy 8-state Kalman Filter + two-stage Hungarian IoU association (`high_thresh` + `low_thresh` occlusion recovery + lost-track buffer).
-- **Multi-Zone Parking & Entry/Exit Analytics (`src/parking/`, `src/entry_exit/`):** Independent per-`(zone_name, track_id)` dwell tracking (`moving`, `temporarily_stopped`, `potentially_parked`, `exited_region`) with duplicate `potentially_parked` suppression per zone and debounced monitored-region entry/exit/occupancy tracking.
-- **Normalized SQLite Persistence & Batched Writes (`src/database/`):** SQLAlchemy 2.x schema in WAL mode storing session configs (`counting_line_norm`, `selected_direction`, `parking_zones_norm`, confidence, parking threshold) alongside 30-frame batched transactional persistence (`_BatchedFrameWriter`) and an async `avc1` `VideoWriter`.
-- **Deterministic Analytics & Grounded Chatbot (`src/analytics/`, `src/chatbot/`):** Local Ollama (`qwen3.5:4b`) synthesis grounded strictly in parameterized SQLite queries with clause-level metric validation (`validate_metric_claims`), lexical SQL pre-validation + SQLite `mode=ro` / `PRAGMA query_only=ON` / `set_authorizer` guardrails, and deterministic fallback.
+Welcome! This project turns raw road video or live camera streams into **accurate traffic counts, parking alerts, and plain-English answers**. Built as a modular end-to-end computer vision and AI system, it lets you draw road counting rules visually, watch vehicles get tracked frame by frame, and ask a conversational AI assistant questions about what happened on the road—backed strictly by saved database records rather than guesswork.
 
 ---
 
-## Architecture Overview
+## 1. Objective of This Project
 
-```text
-   [Video File / Image Dir]        [Local Webcam]         [IP Camera (HTTP/MJPEG/RTSP)]
-              │                          │                              │
-              └──────────────────────────┼──────────────────────────────┘
-                                         ▼
-                        [BaseVideoSource Abstraction]
-                                         │
-                                         ▼
-              [VehicleDetector (YOLO11n + ClassMapper)] ──► [Scene Setup Interactive Canvas]
-                                         │                   (Line A/B + Multi-Zone Parking ROIs)
-                                         ▼
-                     [ByteTracker (Kalman + 2-Stage IoU)]
-                                         │
-          ┌──────────────────────────────┼──────────────────────────────┐
-          ▼                              ▼                              ▼
-[VirtualLineCounter]            [ParkingDetector]              [EntryExitMonitor]
-(Selected Direction Filter)     (Per-Zone ROI + Dwell)         (Polygon Hysteresis)
-          └──────────────────────────────┼──────────────────────────────┘
-                                         ▼
-            [TrafficRepository -> SQLite WAL (30-frame batched commits)]
-                                         │
-          ┌──────────────────────────────┴──────────────────────────────┐
-          ▼                                                             ▼
-[TrafficAnalyticsService]                              [Async avc1 MP4 + 720px UI Preview]
-          │
-          ▼
-[TrafficChatbot (Intent Router + Metric Grounding Guard + Ollama qwen3.5:4b)]
-```
+Manual traffic monitoring does not scale, and plain object detectors alone cannot answer operational questions like *"How many trucks crossed heading inbound?"* or *"Which cars stayed parked longer than 20 seconds?"*.
+
+Our goal is to bridge that gap in one reliable system:
+
+1. **See the road clearly:** Detect cars, buses, trucks, motorcycles, and bicycles in real time.
+2. **Remember each vehicle:** Assign a stable tracking ID to every vehicle across frames, even during brief occlusions.
+3. **Measure real traffic rules:** Count vehicles crossing a user-drawn road line in a chosen direction, detect stationary vehicles across multiple parking bays, and measure zone entries, exits, and occupancy.
+4. **Store clean data:** Save every vehicle trajectory and traffic event in a lightweight relational database so analytics never require re-running heavy video inference.
+5. **Talk to your traffic data:** Provide a friendly conversational AI chatbot (`Traffic AI`) powered by LangGraph and local Ollama that answers traffic questions accurately with strict numerical verification.
 
 ---
 
-## Repository Structure
+## 2. Step-by-Step Approach We Followed
 
-```text
-AI-Powered/
-├── pre_implementation_research/
-│   └── research_references.md      # Literature review & Technical Decision Records
-├── data/
-│   ├── README.md                   # UA-DETRAC documentation & download guide
-│   └── prepare_ua_detrac.py        # Range-request sample extractor & MP4 builder
-├── src/
-│   ├── config.py                   # Environment Settings & SceneAnalyticsConfig ROIs
-│   ├── schemas.py                  # Shared dataclasses across CV, tracking, analytics
-│   ├── pipeline.py                 # Unified TrafficPipeline (process_source & process_video)
-│   ├── components/
-│   │   └── counting_line_canvas/   # Custom HTML5 Canvas component (line & multi-zone editor)
-│   ├── detection/                  # YOLO11n detector, class mapper, video_io, video_source, visualizer
-│   ├── tracking/                   # ByteTrack Kalman + two-stage Hungarian tracker
-│   ├── counting/                   # Directional virtual line crossing & deduplication
-│   ├── parking/                    # Multi-zone ROI + dwell-time parking state machine
-│   ├── entry_exit/                 # Monitored zone entry/exit & occupancy tracking
-│   ├── database/                   # SQLAlchemy models, WAL setup, repository & batched writer
-│   ├── analytics/                  # Deterministic DB-backed analytics metrics
-│   ├── chatbot/                    # Intent router, grounding guard, SQL guard, Ollama engine
-│   └── evaluation/                 # UA-DETRAC XML/CSV loader & separated benchmark
-├── tests/                          # 89 tests across 15 suites (CV, tracking, UI, SQL, grounding, perf)
-├── outputs/                        # evaluation_report.json & small Session 1 sample snapshots
-├── app.py                          # Vehicle Intelligence Command Center (Streamlit entry point)
-├── backgroun_image.jpeg            # Application starry-night full-screen background asset
-├── pytest.ini                      # Pytest markers (live_ollama, local_camera)
-├── requirements.txt
-├── .env.example
-├── .gitignore
-├── README.md
-├── FINAL_PROJECT_REPORT.md
-└── FINAL_AUDIT_REPORT.md
-```
+Think of this system as an assembly line made of **7 clear steps**, where each step passes clean, structured data to the next:
+
+1. **Step 1 — Video & Camera Ingestion (`src/detection/video_source.py`)**  
+   We created one unified input layer (`BaseVideoSource`) that reads MP4/AVI video files, image folders, local webcams, or IP/RTSP cameras seamlessly—while automatically masking any camera passwords in logs and database records.
+
+2. **Step 2 — Vehicle Detection (`src/detection/detector.py`)**  
+   Each frame passes through **YOLO11n** (running on Apple Silicon MPS, CUDA GPU, or CPU fallback). We filter specifically for vehicle classes (`car`, `bus`, `truck`, `motorcycle`, `bicycle`) so non-traffic clutter does not pollute downstream tracking.
+
+3. **Step 3 — Multi-Object Tracking (`src/tracking/bytetrack.py`)**  
+   To prevent counting the same car 30 times per second, we implemented **ByteTrack** from scratch using an 8-state Kalman Filter (to predict motion) and two-stage Hungarian IoU matching (to keep track IDs consistent even when vehicles briefly hide behind another car).
+
+4. **Step 4 — Interactive Scene Setup (`app.py`, `src/components/counting_line_canvas/`)**  
+   Before processing a full video, users see the first frame right away, inspect live preview detections, and draw their **counting line (`A → B`)**, **crossing direction**, and **multiple rectangular parking zones** directly on the image using normalized `(0–1)` coordinates so rules work across any video resolution.
+
+5. **Step 5 — Traffic Rule Analytics (`src/counting/`, `src/parking/`, `src/entry_exit/`)**  
+   - **Line Crossing:** Uses 2D segment intersection and cross-product side checks to count only the selected direction while preventing duplicate counts for the same Track ID.
+   - **Multi-Zone Parking:** Tracks dwell time and movement radius independently for every `(zone_name, track_id)` pair (`moving` → `temporarily_stopped` → `potentially_parked`).
+   - **Entry / Exit:** Uses monitored-region polygon containment with hysteresis debouncing to avoid flickering counts at border edges.
+
+6. **Step 6 — Fast Database Persistence (`src/database/`)**  
+   Every processed run stores session configuration, vehicle histories, counting events, parking events, and entry/exit logs in **SQLite (WAL mode)** via SQLAlchemy 2.x using 30-frame batched writes for smooth speed.
+
+7. **Step 7 — Grounded Conversational Chatbot (`src/chatbot/`)**  
+   A **LangGraph ReAct agent** equips the chatbot with 7 read-only tools (counting metrics, parking status, zone flows, vehicle summaries, session listing/switching, and guarded read-only SQL). When Ollama (`qwen3.5:4b`) formats a friendly reply, our metric-grounding guard verifies every number against SQLite—and falls back deterministically if Ollama is offline or mismatched.
 
 ---
 
-## Installation & Configuration
+## 3. Tools & Tech Stack Used
 
-1. **Verify Python 3.11+ and install dependencies:**
+| Layer | Tools Used | Why We Chose Them |
+|---|---|---|
+| **Object Detection** | `YOLO11n` (`ultralytics`), `PyTorch` | Fast single-stage detector with crisp accuracy and Apple MPS / GPU acceleration. |
+| **Multi-Object Tracking** | Custom `ByteTracker` (`NumPy`, `SciPy`) | Recovers low-confidence occluded detections without heavy deep Re-ID overhead. |
+| **Video & Visuals** | `OpenCV`, `FFmpeg`, `Pillow` | Reliable frame reading, bounding-box/HUD annotation, and fast web-playable H.264 MP4 output (`faststart`). |
+| **Database & Schema** | `SQLite` (WAL), `SQLAlchemy 2.x`, `Pydantic` | Zero-setup relational storage with ACID safety, fast batched inserts, and strict read-only query isolation. |
+| **Conversational AI** | `LangGraph`, `LangChain Core`, `Ollama` (`qwen3.5:4b`) | Explicit tool-calling orchestration + local LLM phrasing + deterministic offline fallback. |
+| **User Interface** | `Streamlit`, Custom HTML5 Canvas | Rapid interactive command center (`Road Setup`, `Traffic Summary`, `Vehicle Logs`) with draggable road rules and floating `Traffic AI` orb. |
+| **Testing & Benchmarks** | `pytest`, `pytest-mock`, `UA-DETRAC` | Automated verification across CV, tracking, SQL security, chatbot grounding, and Streamlit UI flows. |
+
+---
+
+## 4. Visual Output & Verified Results
+
+![Sample Annotated UA-DETRAC Frame](outputs/session_15_frame_0075.jpg)
+
+All numbers below come directly from running the real pipeline and evaluation scripts in this repository:
+
+- **Detection Quality (`UA-DETRAC MVI_20011`, 200 frames, MPS, IoU = 0.50):**  
+  Precision **89.98%** · Recall **82.03%** · F1 **85.82%** · Mean IoU **84.00%** · Detector Speed **44.64 FPS**
+- **Tracking Quality (`ByteTracker` on `MVI_20011`, 200 frames):**  
+  MOTA **73.16%** · IDF1 **81.44%** · ID Switches **9**
+- **End-to-End 4K Pipeline Throughput (910 frames, `2160×3840 @ 30 FPS`):**  
+  Optimized from **5.9 FPS (`154.42s`)** up to **27.39 FPS (`33.23s`)** with bit-exact counting and analytics results.
+- **Automated Test Suite:**  
+  **108 / 108 tests passing** (`pytest -v`), covering CV mapping, tracking recovery, directional counting, multi-zone parking, SQL injection/authorizer guards, metric grounding, video delivery, and Streamlit UI theme & interactions.
+
+---
+
+## 5. Quick Start (Run Locally)
+
+1. **Install dependencies (Python 3.11+ recommended):**
    ```bash
-   python3 --version
    pip install -r requirements.txt
    ```
-   *(Linux / headless deployment note: if deploying on a container without `libGL`, install system `libgl1` + `libglib2.0-0` or use `opencv-python-headless`.)*
-2. **Configure environment variables (optional):**
+2. **Optional environment config:**
    ```bash
    cp .env.example .env
    ```
-3. **Ensure Ollama is running locally with `qwen3.5:4b` (optional — deterministic fallback works offline):**
+3. **Optional local LLM setup (chatbot still works deterministically without it):**
    ```bash
    ollama pull qwen3.5:4b
    ollama serve
    ```
-4. **Download real UA-DETRAC sample sequence (`MVI_20011`, 200 frames):**
+4. **Download sample UA-DETRAC traffic clip & launch the dashboard:**
    ```bash
    python3 data/prepare_ua_detrac.py --sequence detrac_1_MVI_20011 --max-frames 200
+   streamlit run app.py
    ```
-   See [data/README.md](data/README.md) for full-dataset instructions.
 
----
+### Useful Commands
 
-## Running the Application
-
-### 1. Launch the Streamlit Dashboard
 ```bash
-streamlit run app.py
-```
-
-#### Workflow A — Video Mode & Interactive Scene Setup
-1. In the sidebar, keep **Operating Mode = VIDEO MODE** and choose a local video path (default `data/sample_ua_detrac/detrac_1_MVI_20011/MVI_20011.mp4`) or upload an MP4/AVI/MOV.
-2. On **1. Scene Setup**, inspect the cached first-frame preview showing resolution, FPS, and live detections.
-3. Choose **Draw Line** or **Move Line** to draw/drag the virtual counting line directly on the image or reposition `A`/`B` endpoints, then pick **SELECT COUNTING DIRECTION** (`Direction A -> B` or `Direction B -> A`).
-4. Expand **PARKING ZONE EDITOR**, switch canvas mode to **Parking Zones**, and click-and-drag on the video preview to create rectangular zones (`Zone 1`, `Zone 2`, …). Drag corner/edge handles to resize, drag interiors to move, or rename/select/delete individual zones.
-5. Expand **DETECTOR & TEMPORAL PROCESSING PARAMETERS** to tune confidence threshold (`0.15–0.85`), parking stationary duration, parking stationary radius, or max frames.
-6. Click **Confirm Configuration & Process Full Video** to watch live annotated frames stream in place, then explore **2. Analytics Overview**, **3. Tracks & Events**, and **4. Conversational Chatbot** (or reload historical sessions from the sidebar without reprocessing video).
-
-#### Workflow B — Live Camera Mode
-1. Switch sidebar **Operating Mode** to **LIVE CAMERA MODE** and pick **Local Camera** (macOS camera permission required) or **IP Webcam** (`http://.../video` or `rtsp://...`; embedded credentials are masked via `sanitize_stream_url()` and never stored in SQLite).
-2. Click **Test Connection**, configure the counting line/zones, and click **Start Live Monitoring** (and **Stop Live Monitoring** to release camera handles and finalize DB persistence cleanly).
-
-### 2. Run Video Processing via CLI
-```bash
+# Run CLI pipeline directly on a video
 python3 -m src.pipeline --video data/sample_ua_detrac/detrac_1_MVI_20011/MVI_20011.mp4 --direction a_to_b
-```
 
-### 3. Run Separated UA-DETRAC Benchmark & Chatbot Audit
-```bash
+# Run separated detection + tracking benchmark on UA-DETRAC
 python3 -m src.evaluation.benchmark
-```
 
-### 4. Run Tests
-```bash
-# Offline suite (88 tests; excludes live_ollama; runs local camera check if hardware attached)
+# Run offline tests (107 tests) or full test suite including live Ollama (108 tests)
 python3 -m pytest -v -m "not live_ollama"
-
-# Full test suite (89 tests: unit, UI, multi-zone parking, performance, SQL security, grounding, live Ollama)
 python3 -m pytest -v
 ```
 
 ---
 
-## Sample Outputs & Verified Metrics
+## 6. Repository Structure
 
-- Evaluation JSON: [outputs/evaluation_report.json](outputs/evaluation_report.json)
-- Sample annotated UA-DETRAC snapshot: [outputs/session_15_frame_0075.jpg](outputs/session_15_frame_0075.jpg)
-- UA-DETRAC `MVI_20011` (200 frames, `mps`): Raw Detection Precision **0.8998**, Recall **0.8203**, F1 **0.8582**, Mean IoU **0.8400** (`44.64 FPS` in `evaluation_report.json`, accelerated to **`47.98 FPS`** after optimization); ByteTrack Tracking MOTA **0.7316**, IDF1 **0.8144**, IDSW **9**.
-- 910-frame 4K (`2160×3840 @ 30 FPS`) pipeline throughput: improved from **`5.9 FPS` (`154.42s`)** to **`27.39 FPS` (`33.23s`)** on identical Session 7 configuration with bit-exact analytics (`50` unique vehicles, `6` passed, `34` entries, `9` exits).
+```text
+AI-Powered/
+├── app.py                              # Streamlit Command Center + Traffic AI Chatbot UI
+├── src/
+│   ├── pipeline.py                     # End-to-end processing orchestrator
+│   ├── config.py                       # App settings & normalized scene ROI config
+│   ├── schemas.py                      # Shared dataclasses across modules
+│   ├── detection/                      # YOLO11n detector, class mapper, video/camera sources, overlays
+│   ├── tracking/                       # Custom ByteTrack Kalman + 2-stage Hungarian tracker
+│   ├── counting/                       # Directional virtual line counter & deduplication
+│   ├── parking/                        # Multi-zone parking ROI & dwell-time state machine
+│   ├── entry_exit/                     # Monitored-zone entry/exit & occupancy tracking
+│   ├── database/                       # SQLAlchemy ORM, WAL setup & batched writer
+│   ├── analytics/                      # Deterministic DB query metrics
+│   ├── chatbot/                        # LangGraph agent, 7 tools, grounding & SQL security guards
+│   ├── components/                     # Custom HTML5 counting/parking canvas & live camera stream
+│   └── evaluation/                     # UA-DETRAC loader & separated detection/tracking benchmark
+├── data/
+│   ├── README.md                       # UA-DETRAC dataset guide
+│   └── prepare_ua_detrac.py            # Range-request sample downloader & MP4 builder
+├── outputs/
+│   ├── evaluation_report.json          # Saved benchmark report
+│   └── session_15_frame_0075.jpg       # Annotated sample output image
+├── pre_implementation_research/
+│   └── research_references.md          # Literature notes & technical decision records
+├── tests/                              # 108 automated unit, security, UI & pipeline tests
+├── FINAL_PROJECT_REPORT.md             # Deep 20-section engineering report
+└── requirements.txt
+```
 
 ---
 
-## Known Limitations
+## 7. Current Limitations
 
-- **COCO Lack of `van` Class:** Standard COCO-pretrained `yolo11n.pt` detects `car`, `bus`, `truck`, `motorcycle`, and `bicycle`, grouping vans under `car`/`truck`. `vans_passed` reports `0` unless custom UA-DETRAC weights (`CLASS_MAPPING_MODE=detrac`) are supplied.
-- **Monocular Parking Inference:** Dwell-based ROI classification (`potentially_parked`) cannot verify engine state, driver presence, or local parking regulations from video alone.
-- **Small Distant Vehicles:** High-angle UA-DETRAC cameras include tiny far-field cars contributing missed detections (raw detector recall `0.8203` at `conf=0.30`).
-- **Camera Stream Caveats:** Local webcam capture (`cv2.VideoCapture(0)`) was verified on macOS; external IP/RTSP streams depend on network reachability and FFmpeg codec support (verified via deterministic mocked captures). Browser-side remote WebRTC capture is not included (`streamlit-webrtc` not installed).
-- **Local Deployment Scope:** Ollama integration expects a local daemon (`http://localhost:11434`); when unavailable, the chatbot falls back deterministically from stored SQLite metrics.
+- **COCO Vehicle Labels:** Standard COCO `yolo11n.pt` distinguishes `car`, `bus`, `truck`, `motorcycle`, and `bicycle` (grouping vans under `car`/`truck` unless custom UA-DETRAC weights are enabled via `CLASS_MAPPING_MODE=detrac`).
+- **Visual-Only Parking Detection:** Stationary dwell detection cannot tell whether an engine is off or whether a spot permits parking.
+- **Far-Field Vehicles:** Very small distant vehicles on elevated highway cameras account for most missed detections (`82.03%` raw recall at `conf=0.30`).
+- **Cloud Hardware Limits:** On Streamlit Community Cloud (CPU-only), inference runs slower than Apple Silicon MPS or local GPU; live local hardware webcams require running locally (`streamlit run app.py`) or streaming via an accessible IP/RTSP URL.
+
+For deeper mathematical formulas, database schemas, and architecture trade-offs, see [FINAL_PROJECT_REPORT.md](FINAL_PROJECT_REPORT.md) and [pre_implementation_research/research_references.md](pre_implementation_research/research_references.md).
