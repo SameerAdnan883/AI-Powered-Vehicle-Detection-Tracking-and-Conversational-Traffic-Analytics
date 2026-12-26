@@ -2,7 +2,7 @@
 
 **Live App:** https://vehicle-tracking-sameeradnan.streamlit.app/
 
-Welcome! This project turns raw road video or live camera streams into **accurate traffic counts, parking alerts, and plain-English answers**. Built as a modular end-to-end computer vision and AI system, it lets you draw road counting rules visually, watch vehicles get tracked frame by frame, and ask a conversational AI assistant questions about what happened on the road—backed strictly by saved database records rather than guesswork.
+Welcome! This project turns raw road video or live camera streams into **accurate traffic counts, parking alerts. Built as a modular end-to-end computer vision and AI system, it lets you draw road counting rules visually, watch vehicles get tracked frame by frame, and ask a conversational AI assistant questions about what happened on the road—backed strictly by saved database records rather than guesswork.
 
 ---
 
