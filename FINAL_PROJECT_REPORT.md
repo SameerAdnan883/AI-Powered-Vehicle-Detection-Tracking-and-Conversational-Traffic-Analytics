@@ -4,7 +4,7 @@
 
 ## 1. Project Introduction
 
-Urban traffic monitoring requires converting raw surveillance video into structured, queryable, and explainable traffic intelligence. This project implements an end-to-end **Vehicle Intelligence Command Center** that processes recorded videos or live camera feeds, detects and classifies vehicles using YOLO11n, maintains persistent trajectories via a custom ByteTrack tracker, computes directional virtual-line counts, monitors multiple user-defined parking zones, tracks monitored-region entries and exits, persists all structured records to a normalized SQLite database, and answers natural-language questions through a database-grounded conversational chatbot.
+Urban traffic monitoring requires converting raw surveillance video into structured, queryable, and explainable traffic intelligence. This project implements an end-to-end **Vehicle Intelligence Command Center** (deployed live at **https://vehicle-tracking-sameeradnan.streamlit.app/**) that processes recorded videos or live camera feeds, detects and classifies vehicles using YOLO11n, maintains persistent trajectories via a custom ByteTrack tracker, computes directional virtual-line counts, monitors multiple user-defined parking zones, tracks monitored-region entries and exits, persists all structured records to a normalized SQLite database, and answers natural-language questions through a LangGraph-orchestrated, database-grounded conversational chatbot.
 
 All numerical metrics and conversational responses are computed deterministically from stored database records—never fabricated by an LLM and never requiring raw video reprocessing when questions are asked.
 
@@ -26,9 +26,11 @@ flowchart LR
     PRK --> DB
     EE --> DB
     DB --> ANL["TrafficAnalyticsService (Deterministic SQL/ORM)"]
-    ANL --> BOT["TrafficChatbot (Intent Router + Grounding Guard + Ollama)"]
-    TRK --> VIS["DetectionVisualizer -> Async VideoWriter MP4"]
-    ANL --> UI["Streamlit Command Center (app.py)"]
+    ANL --> BOT["TrafficChatbot (LangGraph 7-Tool Agent + Grounding Guard + Ollama)"]
+    TRK --> VIS["DetectionVisualizer -> Async VideoWriter + faststart MP4"]
+    VIS --> ST["Same-Origin Static Delivery (HTTP 206)"]
+    ANL --> UI["Streamlit Command Center & Holo-Orb Chat (app.py)"]
+    ST --> UI
     BOT --> UI
 ```
 
@@ -36,14 +38,15 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    Q["User Question"] --> IR["Intent Router (Rule-Based + Ollama JSON Fallback)"]
+    Q["User Question / Greeting"] --> IR["Intent & Tool Router (LangGraph Agent / Rule-Based Intent)"]
+    IR -->|"Greeting / Capabilities / Session Switch"| CONV["Conversational Reply / Thread & Session Update"]
     IR -->|"Unsupported / Adversarial / Mutation"| UN["Polite Scope Explanation (No Fabrication)"]
-    IR -->|"Supported Traffic Intent"| AN["TrafficAnalyticsService (Parameterized Queries)"]
-    AN --> DB[("SQLite Read Queries — Zero Video Reprocessing")]
+    IR -->|"Traffic Telemetry Intent"| TOOLS["7 Bounded Read-Only Tools (TrafficAnalyticsService / Guarded SQL)"]
+    TOOLS --> DB[("SQLite Read-Only Queries — Zero Video Reprocessing")]
     DB --> JSON["Structured JSON Metrics"]
-    JSON --> LLM["Ollama qwen3.5:4b Response Generation"]
+    JSON --> LLM["Ollama qwen3.5:4b Concise Response Generation"]
     LLM --> GUARD{"Metric-Aware Grounding Validation"}
-    GUARD -->|"Verified Match"| OUT["Final Grounded Answer"]
+    GUARD -->|"Verified Match"| OUT["Streamed Final Grounded Answer"]
     GUARD -->|"Mismatch / Hallucination / Offline"| DET["Deterministic Template Answer"]
 ```
 
@@ -60,8 +63,8 @@ Full decision records (distinguishing `[Literature]`, `[Architecture]`, `[Engine
 | **Line Counting** | 2D Finite Segment Cross-Product + Track Deduplication | Horizontal y-threshold, occupancy delta | Supports arbitrary diagonal/slanted angles, directional filtering (`a_to_b`, `b_to_a`, `both`), and duplicate prevention per `track_id`. |
 | **Parking Detection** | Multi-ROI Polygons + Drift Radius + Dwell Threshold | Single-frame ROI, MOG2 background model | Evaluates each `(zone_name, track_id)` independently across `moving` → `temporarily_stopped` → `potentially_parked` → `exited_region`. |
 | **Database** | SQLite (WAL mode) + SQLAlchemy 2.x | PostgreSQL, MySQL, flat CSV/JSON | Embedded zero-daemon portability, ACID transactions, foreign keys, `mode=ro` URI + `set_authorizer` read-only safety. |
-| **LLM & Chat** | Local Ollama (`qwen3.5:4b`) + Parameterized Analytics + Clause Grounding | Unrestricted Text-to-SQL, LangChain/LangGraph | Private local synthesis paired with deterministic DB math and clause-level metric verification (`grounding.py`). |
-| **UI** | Streamlit + Custom HTML5 Interactive Canvas | CLI-only, static sliders | Direct mouse-based counting line and multi-zone rectangle editing paired with live video preview and session history. |
+| **LLM & Chat** | `LangGraph` + `LangChain Core` + Local `Ollama` (`qwen3.5:4b`) + 7 Bounded Tools + Clause Grounding | Unrestricted Text-to-SQL, stateless single-turn templates | Explicit 7-tool ReAct orchestration with thread memory (`MemorySaver`), natural greetings/follow-ups, deterministic DB math, and clause-level metric verification (`grounding.py`). |
+| **UI & Replay Delivery** | `Streamlit` (Dual Dark/Light Themes) + HTML5 Scene Canvas + Fixed-Height Live Stream + Holo-Orb Chat + `enableStaticServing` H.264 `faststart` MP4 | CLI-only, raw `st.video` byte blobs, static coordinate sliders | Direct mouse-based counting line & multi-zone editing, smooth zero-jump camera preview, HTTP `206` byte-range video seeking on Cloud, and floating Bioluminescent Holo-Orb chatbot with compact & dual-pane full-screen modes. |
 
 ---
 
@@ -160,10 +163,10 @@ Performance optimization (`_BatchedFrameWriter`) batches frame inserts into peri
 
 ## 13. LLM Integration
 
-Implemented in [src/chatbot/engine.py](src/chatbot/engine.py) and [src/chatbot/intent_router.py](src/chatbot/intent_router.py):
-- Connects directly to local Ollama (`http://localhost:11434`, model `qwen3.5:4b`) via HTTP without unnecessary wrapper frameworks, with optional `.env` configuration for OpenAI/Gemini or pure offline rule-based operation.
-- Rule-based intent routing handles unambiguous assignment intents cleanly before optional Ollama JSON intent classification, preventing compact local-model routing errors.
-- If Ollama is offline, `TrafficChatbot` transparently returns accurate deterministic answers synthesized from `TrafficAnalyticsService`.
+Implemented across [src/chatbot/engine.py](src/chatbot/engine.py), [src/chatbot/langgraph_agent.py](src/chatbot/langgraph_agent.py), [src/chatbot/tools.py](src/chatbot/tools.py), and [src/chatbot/intent_router.py](src/chatbot/intent_router.py):
+- **LangGraph Tool Orchestration (`langgraph_agent.py`, `tools.py`):** Wraps database queries into 7 bounded, read-only tools (`get_counting_metrics_tool`, `get_parking_status_tool`, `get_zone_flow_metrics_tool`, `get_vehicle_summary_tool`, `list_sessions_tool`, `switch_active_session_tool`, and `run_safe_readonly_sql_tool`), recording every tool invoked in `tools_called` for transparent UI auditing (`How It Answered`).
+- **Conversational State & UX:** Maintains per-client, per-thread conversation memory (`MemorySaver` keyed by `<client_uid>:<thread_id>`) alongside New/Clear thread controls, active session switching, quick-select suggestion pills, friendly greetings/follow-ups, and token-chunk streaming output (`st.write_stream`) inside the **Bioluminescent Holo-Orb** chatbot (persistent bottom-right toggle icon, `352px` compact dock, and dual-pane full-screen studio).
+- **Local Ollama & Offline Resilience:** Connects directly to local Ollama (`http://localhost:11434`, model `qwen3.5:4b`, `LANGGRAPH_MAX_STEPS=4`) for concise natural-language phrasing, while rule-based routing and deterministic synthesis guarantee zero downtime when Ollama is unavailable (such as on Streamlit Community Cloud).
 
 ---
 
@@ -171,7 +174,7 @@ Implemented in [src/chatbot/engine.py](src/chatbot/engine.py) and [src/chatbot/i
 
 Implemented in [src/chatbot/grounding.py](src/chatbot/grounding.py), [src/chatbot/sql_guard.py](src/chatbot/sql_guard.py), and [src/database/repository.py](src/database/repository.py):
 - **Metric-Aware Grounding Validation:** `validate_metric_claims()` checks every numerical value in Ollama's response against its associated metric (`entries`, `exits`, `vehicles_inside`, `parked`, `total_detected`, `cars_passed`, etc.) including zero values, negative differences, percentage/unit guards, and frame-detection vs. unique-vehicle checks. On mismatch or prompt-injection attempts, `TrafficChatbot` retries once and otherwise overrides with `deterministic_guard_override`.
-- **Read-Only SQL Security:** Any ad-hoc query passes `validate_readonly_sql()` (lexical/regex pre-validation enforcing single `SELECT` statements, blocking DML/DDL/PRAGMA/comments/`UNION`/schema tables/comma-joins, and capping `LIMIT`), then executes against SQLite URI `?mode=ro` with `PRAGMA query_only = ON` and a compiler-level `sqlite3.Connection.set_authorizer` callback restricting reads strictly to the 7 whitelisted application tables.
+- **Read-Only SQL Security:** Any ad-hoc query via `run_safe_readonly_sql_tool` passes `validate_readonly_sql()` (lexical/regex pre-validation enforcing single `SELECT` statements, blocking DML/DDL/PRAGMA/comments/`UNION`/schema tables/comma-joins, and capping `LIMIT`), then executes against SQLite URI `?mode=ro` with `PRAGMA query_only = ON` and a compiler-level `sqlite3.Connection.set_authorizer` callback restricting reads strictly to the 7 whitelisted application tables.
 
 ---
 
@@ -181,6 +184,8 @@ Implemented in [src/chatbot/grounding.py](src/chatbot/grounding.py), [src/chatbo
 2. **COCO vs. UA-DETRAC Class Taxonomy Gap:** COCO weights lack `van`, and `abhineet123/ua_detrac` `annotations.csv` collapses subclasses to `vehicle`.
 3. **Interactive Canvas Snapback on Streamlit Reruns:** Asynchronous HTML5 canvas updates could be overwritten by older Python props when unrelated widgets triggered reruns.
 4. **4K Processing Bottleneck (`5.9 FPS` Baseline):** Processing a 910-frame `2160×3840` MP4 in Streamlit originally took `154.42s` due to 4K PNG UI serialization per update, full-frame ROI alpha blending copies, uncached/cold YOLO runs, per-frame SQLite commits, and synchronous `avc1` writes.
+5. **Streamlit Community Cloud Choppy Video Playback & Linux OpenCV Dependencies:** Browser playback of `st.video()` over cloud proxy stalled repeatedly (`~0.05s` play / `~5s` freeze) because OpenCV `mp4v`/`avc1` placed the MP4 `moov` atom at the end and `st.video` reloaded large media blobs across reruns, alongside headless Linux missing `libGL`, `libglib2.0-0`, and `ffmpeg`.
+6. **Live Camera UI Vertical Jumping & Conversational Scope:** Updating Streamlit images frame-by-frame caused viewport jitter, and earlier single-turn chatbot prompts lacked natural conversation, thread history, and full-screen viewing.
 
 ---
 
@@ -190,14 +195,16 @@ Implemented in [src/chatbot/grounding.py](src/chatbot/grounding.py), [src/chatbo
 2. Enforced honest taxonomy separation in `VehicleClassMapper` and class-agnostic Hungarian matching against CSV `vehicle` ground truth while retaining full XML multi-class support (`load_ua_detrac_xml`).
 3. Solved canvas snapback using `(epoch, event_id, ack_event_id)` synchronization across Python (`state.py`) and JS (`frontend/index.html`) for both counting lines and multi-zone parking rectangles.
 4. Accelerated the 910-frame 4K pipeline from **`5.9 FPS` (`154.42s`)** to **`27.39 FPS` (`33.23s`)** on identical configuration via `VehicleDetector` caching/warmup + COCO class filter, tight-ROI blend slicing + `in_place=True`, async `VideoWriter`, 30-frame SQLite batching, and 5 Hz 720px JPEG preview encoding—without skipping frames or sacrificing accuracy.
+5. Added [packages.txt](packages.txt) (`libgl1`, `libglib2.0-0`, `ffmpeg`), H.264 `faststart` MP4 processing (`relocate_moov_faststart()` + `prepare_web_playable_mp4()` in [src/detection/video_io.py](src/detection/video_io.py)), and same-origin static chunked serving (`enableStaticServing = true` in [.streamlit/config.toml](.streamlit/config.toml) + `publish_static_video()`), verified to support HTTP `206 Partial Content` byte-range seeking cleanly.
+6. Replaced jittery live camera image reruns with a fixed-height zero-rerun component (`src/components/live_camera_stream/`), introduced a dual-theme enterprise UI (`🛣️ Road Setup`, `📊 Traffic Summary`, `📋 Vehicle Logs`), and upgraded the chatbot into a **LangGraph 7-tool agent** with the **Bioluminescent Holo-Orb** persistent icon toggle, compact dock, and dual-pane full-screen studio.
 
 ---
 
 ## 17. Testing and Evaluation
 
-### A. Automated Test Suite (Latest Run)
-- **Offline suite (`python3 -m pytest -v -m "not live_ollama"`):** **88 passed, 1 deselected in 11.60s** across 15 test modules (including [test_multi_zone_parking.py](tests/test_multi_zone_parking.py), [test_performance_optimizations.py](tests/test_performance_optimizations.py), [test_line_state_persistence.py](tests/test_line_state_persistence.py), [test_scene_setup.py](tests/test_scene_setup.py), [test_live_camera.py](tests/test_live_camera.py), [test_evaluation.py](tests/test_evaluation.py), [test_sql_security.py](tests/test_sql_security.py), and [test_chatbot.py](tests/test_chatbot.py)).
-- **Full suite (`python3 -m pytest -v`):** **89 passed in 15.95s** (zero failures, zero skipped; includes live Ollama grounding verification and macOS physical webcam check).
+### A. Automated Test Suite (Latest Verified Run)
+- **Offline suite (`python3 -m pytest -v -m "not live_ollama"`):** **107 passed, 1 deselected in 26.01s** across all 17 test files (`tests/test_*.py`), including [test_multi_zone_parking.py](tests/test_multi_zone_parking.py), [test_performance_optimizations.py](tests/test_performance_optimizations.py), [test_line_state_persistence.py](tests/test_line_state_persistence.py), [test_scene_setup.py](tests/test_scene_setup.py), [test_live_camera.py](tests/test_live_camera.py), [test_evaluation.py](tests/test_evaluation.py), [test_sql_security.py](tests/test_sql_security.py), [test_chatbot.py](tests/test_chatbot.py), [test_ui_theme.py](tests/test_ui_theme.py), and [test_video_playback_delivery.py](tests/test_video_playback_delivery.py).
+- **Full suite (`python3 -m pytest -v`):** **108 passed in 19.25s** (zero failures, zero skipped; includes live Ollama grounding verification and macOS physical webcam check).
 
 ### B. Separated UA-DETRAC Evaluation (`detrac_1_MVI_20011`, 200 frames @ 25 FPS, `mps`)
 Recorded in [outputs/evaluation_report.json](outputs/evaluation_report.json) (preserving Session 1 DB analytics: `39` unique vehicles, `9` passed, `24` entries, `13` exits, `11` inside, `1` parked; sample snapshot: [outputs/session_15_frame_0075.jpg](outputs/session_15_frame_0075.jpg)):
@@ -228,11 +235,10 @@ Recorded in [outputs/evaluation_report.json](outputs/evaluation_report.json) (pr
 
 - Fine-tune `yolo11n`/`yolo11s` on official multi-class UA-DETRAC XML annotations (`car`, `bus`, `van`, `others`).
 - Add camera motion compensation (CMC) for `unstable` handheld/mast-sway camera sequences.
-- Support optional PostgreSQL backend via `.env` `DATABASE_URL` and `streamlit-webrtc` for remote browser webcam streaming.
-- Add Streamlit Community Cloud deployment config (`packages.txt` with `libgl1`, `libglib2.0-0` or `opencv-python-headless`) once connected to GitHub.
+- Support optional PostgreSQL backend via `.env` `DATABASE_URL` and WebRTC relay support for remote browser-originated mobile camera streaming on cloud deployments (Streamlit Community Cloud deployment with [packages.txt](packages.txt), [enableStaticServing](.streamlit/config.toml), and live dashboard at **https://vehicle-tracking-sameeradnan.streamlit.app/** is already complete).
 
 ---
 
 ## 20. Conclusion
 
-The **Vehicle Intelligence Command Center** satisfies every computer vision, multi-object tracking, directional counting, multi-zone parking, entry/exit monitoring, relational persistence, performance, SQL security, and database-grounded conversational AI requirement of the assignment. All 89 automated tests pass cleanly with zero skipped or relaxed assertions, real UA-DETRAC metrics match verified benchmark artifacts (`Precision 89.98%`, `Recall 82.03%`, `F1 85.82%`, `MOTA 73.16%`, `IDF1 81.44%`, `IDSW 9`), and 4K end-to-end processing runs over `4.6×` faster (`27.39 FPS`) with zero loss in detection or tracking fidelity.
+The **Vehicle Intelligence Command Center** satisfies every computer vision, multi-object tracking, directional counting, multi-zone parking, entry/exit monitoring, relational persistence, performance, SQL security, and LangGraph-grounded conversational AI requirement of the assignment. All **108 automated tests** across **17 test modules** pass cleanly with zero skipped or relaxed assertions, real UA-DETRAC metrics match verified benchmark artifacts (`Precision 89.98%`, `Recall 82.03%`, `F1 85.82%`, `MOTA 73.16%`, `IDF1 81.44%`, `IDSW 9`), 4K end-to-end processing runs over `4.6×` faster (`27.39 FPS`) with full accuracy preserved, and the deployed Streamlit Cloud dashboard delivers smooth byte-range MP4 replay alongside the Bioluminescent Holo-Orb conversational interface.
